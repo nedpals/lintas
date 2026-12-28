@@ -103,7 +103,7 @@ test('markdownToPlainText handles Markdown constructs without mangling identifie
 
   assert.equal(
     markdownToPlainText('Talk &mdash; Q&amp;A &rsquo;26 &#xD800;'),
-    'Talk \u2014 Q&A \u201926 &#xD800;',
+    'Talk \u2014 Q&A \u201926 \uFFFD',
   );
 
   assert.equal(markdownToPlainText('a \uE001 b **c** `d`'), 'a \uE001 b c d');
