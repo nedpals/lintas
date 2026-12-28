@@ -9,6 +9,7 @@
 import * as cheerio from 'cheerio';
 import type { OpenAjangEvent } from '@openajang/core';
 import type { Extraction, Candidate, Issue, FieldEvidence } from '../../types.js';
+import { formatTimestampInTimeZone, normalizeAddressStreet } from '../../normalize.js';
 import { parseSchemaOrg } from '../../schema-org.js';
 
 const LUMA_HOSTNAMES = new Set(['lu.ma', 'www.lu.ma', 'luma.com', 'www.luma.com']);
@@ -372,10 +373,18 @@ function parseLocation(
 
     const fullAddr = safeTrim(geo?.full_address);
     const addr = safeTrim(geo?.address);
-    if (fullAddr) {
-      address.street = fullAddr;
-    } else if (addr && addr !== venueName) {
-      address.street = addr;
+    const addressContext = {
+      name: physical.name,
+      locality: address.locality,
+      region: address.region,
+      postalCode: address.postal_code,
+      country: address.country,
+    };
+    const cleanedStreet =
+      normalizeAddressStreet(fullAddr, addressContext) ??
+      (addr && addr !== venueName ? normalizeAddressStreet(addr, addressContext) : undefined);
+    if (cleanedStreet) {
+      address.street = cleanedStreet;
     }
 
     if (Object.keys(address).length > 0) {
@@ -704,6 +713,49 @@ function parseLumaJsonLd(html: string, url: string): Extraction {
   });
 
   if (extraction) {
+    if (extraction.candidate.time_zone) {
+      if (extraction.candidate.starts_at) {
+        extraction.candidate.starts_at = formatTimestampInTimeZone(
+          extraction.candidate.starts_at,
+          extraction.candidate.time_zone,
+        );
+      }
+      if (extraction.candidate.ends_at) {
+        extraction.candidate.ends_at = formatTimestampInTimeZone(
+          extraction.candidate.ends_at,
+          extraction.candidate.time_zone,
+        );
+      }
+      if (extraction.candidate.previous_starts_at) {
+        extraction.candidate.previous_starts_at = extraction.candidate.previous_starts_at.map(
+          (stamp) => formatTimestampInTimeZone(stamp, extraction.candidate.time_zone),
+        );
+      }
+    }
+    if (extraction.candidate.location?.physical?.address?.street) {
+      const physical = extraction.candidate.location.physical;
+      const addr = physical.address!;
+      const cleanedStreet = normalizeAddressStreet(addr.street, {
+        name: physical.name,
+        locality: addr.locality,
+        region: addr.region,
+        postalCode: addr.postal_code,
+        country: addr.country,
+      });
+      if (cleanedStreet) {
+        addr.street = cleanedStreet;
+      } else {
+        const { street: _dropped, ...restAddress } = addr;
+        if (Object.keys(restAddress).length > 0) {
+          physical.address = restAddress;
+        } else {
+          delete physical.address;
+        }
+        if (!physical.name) {
+          physical.status = 'to_be_announced';
+        }
+      }
+    }
     if (!extraction.candidate.url && !fallbackVal.valid) {
       extraction.issues.push({
         code: 'unsafe_url_claim',
@@ -934,6 +986,12 @@ export function parseLuma(html: string, url: string): Extraction {
             excerpt: tz,
             method: 'structured',
           });
+          if (candidate.starts_at) {
+            candidate.starts_at = formatTimestampInTimeZone(candidate.starts_at, tz);
+          }
+          if (candidate.ends_at) {
+            candidate.ends_at = formatTimestampInTimeZone(candidate.ends_at, tz);
+          }
         } else {
           issues.push({
             code: 'invalid_timezone',

@@ -2,7 +2,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { validateForConsumer } from '@openajang/core';
 import { parseLuma } from '../../src/resolver/providers/luma/parser.js';
+
+function validateCandidate(candidate: ReturnType<typeof parseLuma>['candidate']) {
+  return validateForConsumer({
+    openajang: '0.1',
+    type: 'event',
+    status: 'scheduled',
+    updated_at: '2026-11-01T00:00:00Z',
+    ...candidate,
+    publisher: { name: 'Lintas' },
+  });
+}
 
 const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 
@@ -19,16 +31,21 @@ test('luma: realistic offline event extraction from hydration payload', () => {
   assert.equal(extraction.candidate.id, 'https://luma.com/event/evt-synthetic-offline-01');
   assert.equal(extraction.candidate.url, 'https://luma.com/ts-tech-meetup-2026');
   assert.equal(extraction.candidate.title, 'TypeScript Tech Meetup 2026');
-  assert.equal(extraction.candidate.starts_at, '2026-12-15T10:00:00.000Z');
-  assert.equal(extraction.candidate.ends_at, '2026-12-15T13:00:00.000Z');
+  assert.equal(extraction.candidate.starts_at, '2026-12-15T18:00:00+08:00');
+  assert.equal(extraction.candidate.ends_at, '2026-12-15T21:00:00+08:00');
   assert.equal(extraction.candidate.time_zone, 'Asia/Singapore');
+
+  const consumerCheck = validateCandidate(extraction.candidate);
+  assert.equal(consumerCheck.valid, true, JSON.stringify(consumerCheck.errors));
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+    JSON.stringify(consumerCheck.warnings),
+  );
 
   assert.equal(extraction.candidate.location?.type, 'physical');
   assert.equal(extraction.candidate.location?.physical?.name, 'Innovation Hub Level 3');
-  assert.equal(
-    extraction.candidate.location?.physical?.address?.street,
-    '10 Tech Parkway, Singapore 138567',
-  );
+  assert.equal(extraction.candidate.location?.physical?.address?.street, '10 Tech Parkway');
   assert.equal(extraction.candidate.location?.physical?.address?.locality, 'Singapore');
   assert.equal(extraction.candidate.location?.physical?.address?.region, 'Central');
   assert.equal(extraction.candidate.location?.physical?.address?.country, 'SG');
@@ -89,6 +106,14 @@ test('luma: realistic online event extraction with presenting calendar and no ho
   assert.equal(extraction.candidate.title, 'Global Web Standards Forum');
   assert.equal(extraction.candidate.starts_at, '2026-11-20T16:00:00.000Z');
   assert.equal(extraction.candidate.time_zone, 'UTC');
+
+  const consumerCheck = validateCandidate(extraction.candidate);
+  assert.equal(consumerCheck.valid, true, JSON.stringify(consumerCheck.errors));
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+    JSON.stringify(consumerCheck.warnings),
+  );
 
   assert.equal(extraction.candidate.location?.type, 'virtual');
   assert.equal(extraction.candidate.location?.virtual?.url, 'https://zoom.us/j/9876543210');
@@ -531,4 +556,289 @@ test('luma: missing venue details with offline location sets to_be_announced sta
   assert.equal(extraction.candidate.location?.type, 'physical');
   assert.equal(extraction.candidate.location?.physical?.status, 'to_be_announced');
   assert.equal(extraction.candidate.location?.physical?.name, undefined);
+});
+
+test('luma: converts UTC timestamps to event IANA time_zone without mismatch warnings', () => {
+  const cases: Array<{
+    name: string;
+    start_at: string;
+    end_at?: string;
+    timezone: string;
+    expectedStart: string;
+    expectedEnd?: string;
+  }> = [
+    {
+      name: 'Asia/Manila standard',
+      start_at: '2026-09-19T04:00:00.000Z',
+      end_at: '2026-09-19T07:30:00.000Z',
+      timezone: 'Asia/Manila',
+      expectedStart: '2026-09-19T12:00:00+08:00',
+      expectedEnd: '2026-09-19T15:30:00+08:00',
+    },
+    {
+      name: 'Asia/Manila midnight rollover',
+      start_at: '2026-09-19T16:00:00.000Z',
+      end_at: '2026-09-19T18:00:00.000Z',
+      timezone: 'Asia/Manila',
+      expectedStart: '2026-09-20T00:00:00+08:00',
+      expectedEnd: '2026-09-20T02:00:00+08:00',
+    },
+    {
+      name: 'America/New_York EST winter',
+      start_at: '2026-01-15T18:00:00.000Z',
+      timezone: 'America/New_York',
+      expectedStart: '2026-01-15T13:00:00-05:00',
+    },
+    {
+      name: 'America/New_York EDT summer',
+      start_at: '2026-07-15T18:00:00.000Z',
+      timezone: 'America/New_York',
+      expectedStart: '2026-07-15T14:00:00-04:00',
+    },
+    {
+      name: 'Asia/Kolkata half-hour offset',
+      start_at: '2026-09-19T04:00:00.000Z',
+      timezone: 'Asia/Kolkata',
+      expectedStart: '2026-09-19T09:30:00+05:30',
+    },
+    {
+      name: 'Pacific/Chatham winter +12:45',
+      start_at: '2026-07-01T12:00:00.000Z',
+      timezone: 'Pacific/Chatham',
+      expectedStart: '2026-07-02T00:45:00+12:45',
+    },
+    {
+      name: 'Pacific/Chatham summer +13:45',
+      start_at: '2026-01-01T12:00:00.000Z',
+      timezone: 'Pacific/Chatham',
+      expectedStart: '2026-01-02T01:45:00+13:45',
+    },
+    {
+      name: 'America/St_Johns winter -03:30',
+      start_at: '2026-01-15T18:00:00.000Z',
+      timezone: 'America/St_Johns',
+      expectedStart: '2026-01-15T14:30:00-03:30',
+    },
+    {
+      name: 'America/St_Johns summer -02:30',
+      start_at: '2026-07-15T18:00:00.000Z',
+      timezone: 'America/St_Johns',
+      expectedStart: '2026-07-15T15:30:00-02:30',
+    },
+    {
+      name: 'Europe/London winter emits +00:00',
+      start_at: '2026-01-15T18:00:00.000Z',
+      timezone: 'Europe/London',
+      expectedStart: '2026-01-15T18:00:00+00:00',
+    },
+    {
+      name: 'Europe/London summer emits +01:00',
+      start_at: '2026-07-15T18:00:00.000Z',
+      timezone: 'Europe/London',
+      expectedStart: '2026-07-15T19:00:00+01:00',
+    },
+    {
+      name: 'Etc/UTC preserves Z suffix',
+      start_at: '2026-11-20T16:00:00.000Z',
+      timezone: 'Etc/UTC',
+      expectedStart: '2026-11-20T16:00:00.000Z',
+    },
+    {
+      name: 'Etc/GMT preserves Z suffix',
+      start_at: '2026-11-20T16:00:00.000Z',
+      timezone: 'Etc/GMT',
+      expectedStart: '2026-11-20T16:00:00.000Z',
+    },
+    {
+      name: 'non-zero fractional seconds preserved',
+      start_at: '2026-09-19T04:00:00.250Z',
+      timezone: 'Asia/Manila',
+      expectedStart: '2026-09-19T12:00:00.250+08:00',
+    },
+    {
+      name: 'date-only untouched',
+      start_at: '2026-12-01',
+      timezone: 'Asia/Manila',
+      expectedStart: '2026-12-01',
+    },
+    {
+      name: 'offsetless clock time untouched',
+      start_at: '2026-12-01T14:30:00',
+      timezone: 'Asia/Manila',
+      expectedStart: '2026-12-01T14:30:00',
+    },
+  ];
+
+  for (const tc of cases) {
+    const data = {
+      event: {
+        api_id: 'evt-tz',
+        url: 'tz-test',
+        name: 'TZ Test Event',
+        start_at: tc.start_at,
+        ...(tc.end_at ? { end_at: tc.end_at } : {}),
+        timezone: tc.timezone,
+        location_type: 'online',
+        virtual_info: { meeting_url: 'https://zoom.us/j/123456' },
+      },
+      hosts: [{ name: 'TZ Host' }],
+    };
+    const html = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: { pageProps: { initialData: { data } } },
+    })}</script>`;
+
+    const ext = parseLuma(html, 'https://luma.com/tz-test');
+    assert.equal(ext.candidate.starts_at, tc.expectedStart, tc.name);
+    if (tc.expectedEnd) {
+      assert.equal(ext.candidate.ends_at, tc.expectedEnd, `${tc.name} (end)`);
+    }
+
+    if (tc.start_at !== '2026-12-01T14:30:00') {
+      const consumerCheck = validateCandidate(ext.candidate);
+      assert.equal(
+        consumerCheck.valid,
+        true,
+        `${tc.name}: ${JSON.stringify(consumerCheck.errors)}`,
+      );
+      assert.equal(
+        consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+        false,
+        `${tc.name}: ${JSON.stringify(consumerCheck.warnings)}`,
+      );
+    } else {
+      assert.ok(ext.issues.some((i) => i.code === 'offsetless_datetime'));
+    }
+  }
+});
+
+test('luma: JSON-LD fallback converts UTC timestamps when timezone is supplied', () => {
+  const html = `<!DOCTYPE html><html><head><script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Event",
+    "name": "Manila JSON-LD Event",
+    "startDate": "2026-09-19T04:00:00.000Z",
+    "endDate": "2026-09-19T06:00:00.000Z",
+    "timezone": "Asia/Manila",
+    "location": { "@type": "VirtualLocation", "url": "https://zoom.us/j/123456" },
+    "organizer": { "@type": "Organization", "name": "Manila Org" }
+  }
+  </script></head></html>`;
+
+  const ext = parseLuma(html, 'https://luma.com/manila-jsonld');
+  assert.equal(ext.candidate.starts_at, '2026-09-19T12:00:00+08:00');
+  assert.equal(ext.candidate.ends_at, '2026-09-19T14:00:00+08:00');
+  const consumerCheck = validateCandidate(ext.candidate);
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+    JSON.stringify(consumerCheck.warnings),
+  );
+});
+
+test('luma: JSON-LD fallback normalizes duplicated address.street segments', () => {
+  const html = `<!DOCTYPE html><html><head><script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Event",
+    "name": "London JSON-LD Event",
+    "startDate": "2026-09-19T10:00:00Z",
+    "location": {
+      "@type": "Place",
+      "name": "Town Hall",
+      "address": {
+        "@type": "PostalAddress",
+        "streetAddress": "Town Hall, 10 Downing St, London SW1A 2AA, United Kingdom",
+        "addressLocality": "London",
+        "addressCountry": "GB"
+      }
+    },
+    "organizer": { "@type": "Organization", "name": "London Org" }
+  }
+  </script></head></html>`;
+
+  const ext = parseLuma(html, 'https://luma.com/london-jsonld');
+  assert.equal(ext.candidate.location?.physical?.address?.street, '10 Downing St');
+});
+
+test('luma: strips duplicated leading venue name and trailing locality/admin/country from address.street', () => {
+  const cases: Array<{
+    name: string;
+    geo: Record<string, unknown>;
+    expectedStreet: string | undefined;
+  }> = [
+    {
+      name: 'Issue #2 Fika Cafe Davao City example',
+      geo: {
+        name: 'Fika Cafe - Lapu-Lapu',
+        full_address:
+          'Fika Cafe - Lapu-Lapu, Diamond Piazza, Lapu-Lapu St, Barangay 15-B, Poblacion District, Davao City, Davao del Sur, Philippines',
+        city: 'Davao City',
+        region: 'Davao Region',
+        country_code: 'PH',
+      },
+      expectedStreet: 'Diamond Piazza, Lapu-Lapu St, Barangay 15-B, Poblacion District',
+    },
+    {
+      name: 'omits street when all segments duplicate structured fields',
+      geo: {
+        name: 'Downtown Area',
+        full_address: 'Davao City, Philippines',
+        city: 'Davao City',
+        country_code: 'PH',
+      },
+      expectedStreet: undefined,
+    },
+    {
+      name: 'preserves street name containing locality substring',
+      geo: {
+        name: 'Coffee Spot',
+        full_address: 'Manila Ave, Makati',
+        city: 'Manila',
+        country_code: 'PH',
+      },
+      expectedStreet: 'Manila Ave, Makati',
+    },
+    {
+      name: 'strips US city/state/postal/country suffixes',
+      geo: {
+        name: 'Startup HQ',
+        full_address:
+          'Startup HQ, 500 Market St, Suite 200, San Francisco, CA 94105, United States',
+        city: 'San Francisco',
+        region: 'CA',
+        postal_code: '94105',
+        country_code: 'US',
+      },
+      expectedStreet: '500 Market St, Suite 200',
+    },
+  ];
+
+  for (const tc of cases) {
+    const data = {
+      event: {
+        api_id: 'evt-addr',
+        url: 'addr-test',
+        name: 'Address Test Event',
+        start_at: '2026-09-19T04:00:00.000Z',
+        timezone: 'Asia/Manila',
+        location_type: 'offline',
+        geo_address_info: tc.geo,
+      },
+      hosts: [{ name: 'Host' }],
+    };
+    const html = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: { pageProps: { initialData: { data } } },
+    })}</script>`;
+
+    const ext = parseLuma(html, 'https://luma.com/addr-test');
+    assert.equal(ext.candidate.location?.physical?.address?.street, tc.expectedStreet, tc.name);
+    if (tc.expectedStreet === undefined) {
+      assert.equal(
+        'street' in (ext.candidate.location?.physical?.address ?? {}),
+        false,
+        `${tc.name}: street key should be omitted`,
+      );
+    }
+  }
 });
