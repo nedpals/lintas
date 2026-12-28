@@ -1,0 +1,24 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//Events//EN
+BEGIN:VEVENT
+UID:evt-2026-community-meetup@example.org
+DTSTAMP:20261001T080000Z
+LAST-MODIFIED:20261020T091500Z
+SUMMARY:Community Meetup\, Autumn Edition
+DESCRIPTION:Talks and food.\nBring a friend\; all welcome.\n
+ Second line is folded across two physical lines.
+DTSTART;TZID=Asia/Manila:20261201T180000
+DTEND;TZID=Asia/Manila:20261201T210000
+LOCATION:Creative Hub\, 5th Floor
+GEO:14.5547;121.0244
+URL:https://example.org/events/autumn-meetup
+ORGANIZER;CN="Example Community":mailto:organizer@example.org
+STATUS:CONFIRMED
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:Reminder alarm text
+TRIGGER:-PT15M
+END:VALARM
+END:VEVENT
+END:VCALENDAR

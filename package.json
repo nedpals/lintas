@@ -1,0 +1,43 @@
+{
+  "name": "lintas",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Turn event listings into OpenAjang Atom feeds",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nedpals/lintas.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test tests/*.test.ts tests/resolver/*.test.ts",
+    "start": "node dist/api/node.js",
+    "dev": "tsx watch src/api/node.ts",
+    "format": "biome format --write .",
+    "format:check": "biome format ."
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "packageManager": "pnpm@11.9.0",
+  "dependencies": {
+    "@hono/node-server": "2.1.6",
+    "@openajang/core": "0.1.0-rc.8",
+    "@openajang/feeds": "0.1.0-rc.8",
+    "@openajang/resolver": "0.1.0-rc.8",
+    "cheerio": "1.1.2",
+    "hono": "4.13.16",
+    "ical.js": "2.2.1",
+    "ipaddr.js": "2.2.0",
+    "safe-stable-stringify": "2.5.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.4",
+    "@types/node": "24.0.7",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Edge Cases and Strange Types</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Event",
+        "@id": "#cycle-a",
+        "name": "Circular Reference Symposium",
+        "startDate": "2026-12-01T10:00:00Z",
+        "organizer": { "@id": "#cycle-b" },
+        "location": { "@id": "#cycle-b" }
+      },
+      {
+        "@id": "#cycle-b",
+        "@type": "Organization",
+        "name": "Recursive Guild",
+        "organizer": { "@id": "#cycle-a" },
+        "location": { "@id": "#cycle-a" },
+        "offers": 12345,
+        "image": null
+      },
+      {
+        "@type": 999,
+        "name": "Invalid type entity"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <h1>Edge Cases</h1>
+</body>
+</html>

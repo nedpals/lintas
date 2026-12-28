@@ -1,0 +1,51 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//Community Calendar//EN
+X-WR-CALNAME:Example Community Calendar
+BEGIN:VEVENT
+UID:evt-2026-community-meetup@example.org
+DTSTAMP:20261001T080000Z
+LAST-MODIFIED:20261020T091500Z
+SUMMARY:Community Meetup\, Autumn Edition
+DESCRIPTION:Talks and food.\nBring a friend\; all welcome.
+DTSTART;TZID=Asia/Manila:20261201T180000
+DTEND;TZID=Asia/Manila:20261201T210000
+LOCATION:Creative Hub\, 5th Floor
+GEO:14.5547;121.0244
+URL:https://example.org/events/autumn-meetup
+ORGANIZER;CN="Example Community":mailto:organizer@example.org
+STATUS:CONFIRMED
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:Reminder alarm text
+TRIGGER:-PT15M
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:urn:uuid:5f0d1c5e-0e0a-4f6a-9a2b-3f6f1d2a7b10
+DTSTAMP:20261001T080000Z
+SUMMARY:Winter Hackathon
+DTSTART;TZID=Asia/Manila:20261212T090000
+DTEND;TZID=Asia/Manila:20261213T180000
+LOCATION:Davao Innovation Hub
+URL:https://example.org/events/winter-hackathon
+ORGANIZER;CN=Example Community:mailto:organizer@example.org
+STATUS:CANCELLED
+END:VEVENT
+BEGIN:VEVENT
+UID:missing-required-fields@example.org
+DTSTAMP:20261001T080000Z
+SUMMARY:Unnamed Draft
+DTSTART:20261220T100000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:weekly-standup@example.org
+DTSTAMP:20261001T080000Z
+SUMMARY:Weekly Standup
+DTSTART:20261201T100000Z
+DTEND:20261201T103000Z
+RRULE:FREQ=WEEKLY;COUNT=10
+LOCATION:Room 1
+ORGANIZER;CN=Team:mailto:team@example.org
+END:VEVENT
+END:VCALENDAR

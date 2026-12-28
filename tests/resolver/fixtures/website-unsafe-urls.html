@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Security Demonstration Event</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Event",
+    "name": "Security Boundary Test Event",
+    "url": "javascript:alert(1)",
+    "@id": "https://127.0.0.1/events/admin-1",
+    "startDate": "2026-11-01T10:00:00Z",
+    "eventAttendanceMode": "https://schema.org/OnlineEventAttendanceMode",
+    "location": {
+      "@type": "VirtualLocation",
+      "url": "https://localhost:9000/meeting"
+    },
+    "organizer": {
+      "@type": "Organization",
+      "name": "Security Labs",
+      "url": "https://admin:pass@private.internal/team"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Security Test</h1>
+</body>
+</html>

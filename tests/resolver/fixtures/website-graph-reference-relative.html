@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Autumn Hackathon 2026</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Hackathon",
+        "@id": "#hackathon-event",
+        "url": "/event/autumn-hackathon",
+        "name": "Autumn Hackathon 2026",
+        "description": "48 hours of rapid prototyping and software craft.",
+        "startDate": "2026-11-20T18:00:00Z",
+        "endDate": "2026-11-22T18:00:00Z",
+        "location": { "@id": "#venue-ref" },
+        "organizer": { "@id": "#org-ref" },
+        "image": {
+          "@type": "ImageObject",
+          "url": "/img/hackathon.jpg"
+        }
+      },
+      {
+        "@id": "#venue-ref",
+        "@type": "Place",
+        "name": "District Innovation Hub",
+        "address": {
+          "@type": "PostalAddress",
+          "streetAddress": "42 Creative Ave",
+          "addressLocality": "Austin",
+          "addressRegion": "TX",
+          "postalCode": "78701",
+          "addressCountry": "US"
+        }
+      },
+      {
+        "@id": "#org-ref",
+        "@type": "Organization",
+        "name": "Open Builders Guild",
+        "url": "/org/open-builders",
+        "email": "hack@openbuilders.org"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <h1>Autumn Hackathon 2026</h1>
+</body>
+</html>

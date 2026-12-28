@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Resilient Community Meetup</title>
+  <!-- Script 0 is malformed JSON-LD -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Event",
+    "name": "Broken JSON Event",
+    "startDate": "2026-11-01
+  </script>
+  <!-- Script 1 is valid JSON-LD -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SocialEvent",
+    "name": "Resilient Community Meetup",
+    "url": "https://community.example.org/resilient-meetup",
+    "startDate": "2026-11-25T18:30:00Z",
+    "location": {
+      "@type": "Place",
+      "name": "Community Library Lounge"
+    },
+    "organizer": {
+      "@type": "Organization",
+      "name": "Resilient Neighborhood Association"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Resilient Community Meetup</h1>
+</body>
+</html>
