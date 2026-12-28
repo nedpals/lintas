@@ -276,6 +276,8 @@ export const OPENAPI_DOCUMENT = {
     '/feeds/{platform}/{sourceId}.atom': {
       get: {
         summary: 'Canonical Atom feed',
+        description:
+          'Returns the current OpenAjang Atom feed for a stored source. Includes an RFC 5005 prev-archive link when archive mode is enabled and older entries have been archived.',
         parameters: [
           {
             name: 'platform',
@@ -298,6 +300,43 @@ export const OPENAPI_DOCUMENT = {
           '404': { $ref: '#/components/responses/Error' },
           '429': { $ref: '#/components/responses/RateLimited' },
           '502': { $ref: '#/components/responses/Error' },
+        },
+      },
+    },
+    '/feeds/{platform}/{sourceId}/archive/{seq}.atom': {
+      get: {
+        summary: 'RFC 5005 archived Atom feed document',
+        description:
+          'Opt-in RFC 5005 section 4 archived feed document containing <fh:archive/> along with current, prev-archive, and next-archive links when available.',
+        parameters: [
+          {
+            name: 'platform',
+            in: 'path',
+            required: true,
+            schema: {
+              type: 'string',
+              enum: ['luma', 'bevy', 'facebook', 'meetup', 'ics', 'website'],
+            },
+          },
+          { name: 'sourceId', in: 'path', required: true, schema: { type: 'string' } },
+          {
+            name: 'seq',
+            in: 'path',
+            required: true,
+            schema: { type: 'integer', minimum: 1 },
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Archived Atom XML document',
+            content: { 'application/atom+xml': { schema: { type: 'string' } } },
+          },
+          '304': { description: 'Not modified' },
+          '404': {
+            description: 'Archive disabled, unknown, or expired by retention',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+          },
+          '429': { $ref: '#/components/responses/RateLimited' },
         },
       },
     },
@@ -333,8 +372,14 @@ export const OPENAPI_DOCUMENT = {
             content: { 'application/vnd.openajang+json': { schema: { type: 'object' } } },
           },
           '304': { description: 'Not modified' },
-          '404': { $ref: '#/components/responses/Error' },
-          '410': { $ref: '#/components/responses/Error' },
+          '404': {
+            description: 'Event document not found or pruned by retention',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+          },
+          '410': {
+            description: 'Event document retired and superseded by a newer identity',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+          },
           '429': { $ref: '#/components/responses/RateLimited' },
         },
       },
