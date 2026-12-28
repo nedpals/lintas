@@ -28,14 +28,22 @@
     "@openajang/feeds": "0.1.0-rc.9",
     "@openajang/resolver": "0.1.0-rc.9",
     "cheerio": "1.1.2",
+    "entities": "^9.0.0",
     "hono": "4.13.16",
+    "html-to-text": "^10.0.1",
+    "i18n-iso-countries": "^7.14.0",
     "ical.js": "2.2.1",
     "ipaddr.js": "2.2.0",
+    "luxon": "^3.7.2",
+    "marked": "^18.4.4",
+    "postcode-validator": "^3.15.3",
     "safe-stable-stringify": "2.5.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.4",
+    "@types/html-to-text": "^9.0.4",
+    "@types/luxon": "^3.7.6",
     "@types/node": "24.0.7",
     "tsx": "4.20.6",
     "typescript": "5.9.3"

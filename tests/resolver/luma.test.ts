@@ -2,7 +2,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { validateForConsumer } from '@openajang/core';
 import { parseLuma } from '../../src/resolver/providers/luma/parser.js';
+
+function validateCandidate(candidate: ReturnType<typeof parseLuma>['candidate']) {
+  return validateForConsumer({
+    openajang: '0.1',
+    type: 'event',
+    status: 'scheduled',
+    updated_at: '2026-11-01T00:00:00Z',
+    ...candidate,
+    publisher: { name: 'Lintas' },
+  });
+}
 
 const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 
@@ -19,16 +31,21 @@ test('luma: realistic offline event extraction from hydration payload', () => {
   assert.equal(extraction.candidate.id, 'https://luma.com/event/evt-synthetic-offline-01');
   assert.equal(extraction.candidate.url, 'https://luma.com/ts-tech-meetup-2026');
   assert.equal(extraction.candidate.title, 'TypeScript Tech Meetup 2026');
-  assert.equal(extraction.candidate.starts_at, '2026-12-15T10:00:00.000Z');
-  assert.equal(extraction.candidate.ends_at, '2026-12-15T13:00:00.000Z');
+  assert.equal(extraction.candidate.starts_at, '2026-12-15T18:00:00+08:00');
+  assert.equal(extraction.candidate.ends_at, '2026-12-15T21:00:00+08:00');
   assert.equal(extraction.candidate.time_zone, 'Asia/Singapore');
+
+  const consumerCheck = validateCandidate(extraction.candidate);
+  assert.equal(consumerCheck.valid, true, JSON.stringify(consumerCheck.errors));
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+    JSON.stringify(consumerCheck.warnings),
+  );
 
   assert.equal(extraction.candidate.location?.type, 'physical');
   assert.equal(extraction.candidate.location?.physical?.name, 'Innovation Hub Level 3');
-  assert.equal(
-    extraction.candidate.location?.physical?.address?.street,
-    '10 Tech Parkway, Singapore 138567',
-  );
+  assert.equal(extraction.candidate.location?.physical?.address?.street, '10 Tech Parkway');
   assert.equal(extraction.candidate.location?.physical?.address?.locality, 'Singapore');
   assert.equal(extraction.candidate.location?.physical?.address?.region, 'Central');
   assert.equal(extraction.candidate.location?.physical?.address?.country, 'SG');
@@ -89,6 +106,14 @@ test('luma: realistic online event extraction with presenting calendar and no ho
   assert.equal(extraction.candidate.title, 'Global Web Standards Forum');
   assert.equal(extraction.candidate.starts_at, '2026-11-20T16:00:00.000Z');
   assert.equal(extraction.candidate.time_zone, 'UTC');
+
+  const consumerCheck = validateCandidate(extraction.candidate);
+  assert.equal(consumerCheck.valid, true, JSON.stringify(consumerCheck.errors));
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+    JSON.stringify(consumerCheck.warnings),
+  );
 
   assert.equal(extraction.candidate.location?.type, 'virtual');
   assert.equal(extraction.candidate.location?.virtual?.url, 'https://zoom.us/j/9876543210');
@@ -531,4 +556,77 @@ test('luma: missing venue details with offline location sets to_be_announced sta
   assert.equal(extraction.candidate.location?.type, 'physical');
   assert.equal(extraction.candidate.location?.physical?.status, 'to_be_announced');
   assert.equal(extraction.candidate.location?.physical?.name, undefined);
+});
+
+test('luma: converts UTC timestamps to local time_zone and deduplicates address.street', () => {
+  const data = {
+    event: {
+      api_id: 'evt-davao',
+      url: 'davao-meetup',
+      name: 'Davao Meetup',
+      start_at: '2026-09-19T04:00:00.000Z',
+      end_at: '2026-09-19T11:00:00.000Z',
+      timezone: 'Asia/Manila',
+      location_type: 'offline',
+      geo_address_info: {
+        name: 'Fika Cafe - Lapu-Lapu',
+        full_address:
+          'Fika Cafe - Lapu-Lapu, Diamond Piazza, Lapu-Lapu St, Barangay 15-B, Poblacion District, Davao City, Davao del Sur, Philippines',
+        city: 'Davao City',
+        region: 'Davao Region',
+        country_code: 'PH',
+      },
+    },
+    hosts: [{ name: 'Davao Host' }],
+  };
+  const html = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: { pageProps: { initialData: { data } } },
+  })}</script>`;
+
+  const ext = parseLuma(html, 'https://luma.com/davao-meetup');
+  assert.equal(ext.candidate.starts_at, '2026-09-19T12:00:00+08:00');
+  assert.equal(ext.candidate.ends_at, '2026-09-19T19:00:00+08:00');
+  assert.equal(
+    ext.candidate.location?.physical?.address?.street,
+    'Diamond Piazza, Lapu-Lapu St, Barangay 15-B, Poblacion District',
+  );
+  const consumerCheck = validateCandidate(ext.candidate);
+  assert.equal(consumerCheck.valid, true);
+  assert.equal(
+    consumerCheck.warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+  );
+});
+
+test('luma: JSON-LD fallback converts timezone offsets and deduplicates address.street', () => {
+  const html = `<!DOCTYPE html><html><head><script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Event",
+    "name": "Manila JSON-LD Event",
+    "startDate": "2026-09-19T04:00:00.000Z",
+    "endDate": "2026-09-19T06:00:00.000Z",
+    "timezone": "Asia/Manila",
+    "location": {
+      "@type": "Place",
+      "name": "Town Hall",
+      "address": {
+        "@type": "PostalAddress",
+        "streetAddress": "Town Hall, 10 Downing St, London SW1A 2AA, United Kingdom",
+        "addressLocality": "London",
+        "addressCountry": "GB"
+      }
+    },
+    "organizer": { "@type": "Organization", "name": "Manila Org" }
+  }
+  </script></head></html>`;
+
+  const ext = parseLuma(html, 'https://luma.com/manila-jsonld');
+  assert.equal(ext.candidate.starts_at, '2026-09-19T12:00:00+08:00');
+  assert.equal(ext.candidate.ends_at, '2026-09-19T14:00:00+08:00');
+  assert.equal(ext.candidate.location?.physical?.address?.street, '10 Downing St');
+  assert.equal(
+    validateCandidate(ext.candidate).warnings.some((w) => w.code === 'timezone-offset-mismatch'),
+    false,
+  );
 });

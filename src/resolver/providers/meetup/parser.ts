@@ -8,12 +8,17 @@
 import * as cheerio from 'cheerio';
 import { meetupEventId } from '../../../identity.js';
 import {
+  decodeHtmlEntities,
+  markdownToPlainText,
+  normalizeAddressStreet,
+  normalizePhysicalAddress,
+} from '../../normalize.js';
+import {
   isRecord,
   parseDateTime,
   parseDateTimeOnly,
   parseSchemaOrg,
   safeTrim,
-  stripHtml,
   validateAndResolveUrl,
 } from '../../schema-org.js';
 import type { Candidate, Extraction, FieldEvidence, Issue } from '../../types.js';
@@ -39,40 +44,11 @@ const PLACEHOLDER_VENUE_PATTERNS = [
   /^online\s+event$/i,
 ];
 
-const HTML_MARKUP_PATTERN = /<\/?[a-z][a-z0-9]*(?:\s[^>]*)?>/i;
 const EXPLICIT_URL_PATTERN = /https?:\/\/[^\s<>")]+/gi;
 
 const RSVP_GATED_INSTRUCTIONS = 'Online event link is available to registered attendees on Meetup.';
 
 type ApolloState = Record<string, unknown>;
-
-const NAMED_HTML_ENTITIES: Record<string, string> = {
-  nbsp: ' ',
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-};
-
-function decodeHtmlEntities(input: string): string {
-  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity: string) => {
-    const lower = entity.toLowerCase();
-    if (lower.startsWith('#x')) {
-      const codePoint = Number.parseInt(lower.slice(2), 16);
-      return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : match;
-    }
-    if (lower.startsWith('#')) {
-      const codePoint = Number.parseInt(lower.slice(1), 10);
-      return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : match;
-    }
-    return NAMED_HTML_ENTITIES[lower] ?? match;
-  });
-}
 
 function extractEventId(value: unknown): string | undefined {
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
@@ -120,12 +96,8 @@ function normalizeTitle(raw: unknown): string | undefined {
 function normalizeDescription(raw: unknown): string | undefined {
   const trimmed = safeTrim(raw);
   if (!trimmed) return undefined;
-  if (HTML_MARKUP_PATTERN.test(trimmed)) {
-    const stripped = decodeHtmlEntities(stripHtml(trimmed)).trim();
-    return stripped || undefined;
-  }
-  const decoded = decodeHtmlEntities(trimmed).trim();
-  return decoded || undefined;
+  const plain = markdownToPlainText(trimmed);
+  return plain || undefined;
 }
 
 function isPlaceholderVenueName(value: string | undefined): boolean {
@@ -464,6 +436,7 @@ function sanitizeFallbackLocation(
           physical.status = 'to_be_announced';
         }
       }
+      normalizePhysicalAddress(physical);
     }
 
     result.physical = physical;
@@ -521,7 +494,18 @@ function mergeJsonLdGaps(
 
   copyField('title', '/title');
   // Never overwrite __NEXT_DATA__ description with JSON-LD's truncated excerpt.
-  copyField('description', '/description');
+  for (const key of ['description', 'summary'] as const) {
+    if (candidate[key] !== undefined || fallback[key] === undefined) continue;
+    const normalized = normalizeDescription(fallback[key]);
+    if (!normalized) continue;
+    candidate[key] = normalized;
+    const path = `/${key}`;
+    for (const item of jsonLd.evidence) {
+      if (item.path === path || item.path.startsWith(`${path}/`)) {
+        evidence.push(item);
+      }
+    }
+  }
   copyField('starts_at', '/starts_at');
   if (
     candidate.ends_at === undefined &&
@@ -585,6 +569,12 @@ export function parseMeetup(html: string, url: string): Extraction {
       !isEndStrictlyAfterStart(candidate.starts_at, candidate.ends_at)
     ) {
       delete candidate.ends_at;
+    }
+    for (const key of ['description', 'summary'] as const) {
+      if (candidate[key] === undefined) continue;
+      const normalized = normalizeDescription(candidate[key]);
+      if (normalized) candidate[key] = normalized;
+      else delete candidate[key];
     }
     if (candidate.location) {
       candidate.location = sanitizeFallbackLocation(candidate.location, fallbackIssues, targetUrl);
@@ -800,7 +790,6 @@ export function parseMeetup(html: string, url: string): Extraction {
         const hasRealStreet = street !== undefined && !isPlaceholderVenueName(street);
 
         const address: Record<string, string> = {};
-        if (hasRealStreet) address.street = street;
         const locality = safeTrim(venue.city);
         if (locality && !isPlaceholderVenueName(locality)) address.locality = locality;
         const region = safeTrim(venue.state);
@@ -809,11 +798,21 @@ export function parseMeetup(html: string, url: string): Extraction {
         if (postalCode && !isPlaceholderVenueName(postalCode)) address.postal_code = postalCode;
         const country = safeTrim(venue.country)?.toUpperCase();
         if (country && /^[A-Z]{2}$/.test(country)) address.country = country;
+        if (hasRealStreet) {
+          const cleanedStreet = normalizeAddressStreet(street, {
+            name: hasRealName ? venueName : undefined,
+            locality: address.locality,
+            region: address.region,
+            postalCode: address.postal_code,
+            country: address.country,
+          });
+          if (cleanedStreet) address.street = cleanedStreet;
+        }
         if (Object.keys(address).length > 0) {
           physical.address = address;
         }
 
-        if (hasRealName || hasRealStreet) {
+        if (hasRealName || Boolean(address.street)) {
           physical.status = 'confirmed';
           if (hasRealName) physical.name = venueName;
 

@@ -83,22 +83,28 @@ function sortSources(sources: readonly SourceRow[]): SourceRow[] {
   });
 }
 
+function hasExternalFeed(source: SourceRow): boolean {
+  return source.externalFeedUrl !== null && source.externalFeedUrl.trim() !== '';
+}
+
 export function listPublicFeeds(store: BridgeStore, baseUrl: string): PublicFeedSummary[] {
-  return sortSources(store.listSources()).map((source) => ({
-    id: `${source.platform}/${source.sourceId}`,
-    platform: source.platform,
-    sourceId: source.sourceId,
-    title: source.title,
-    websiteUrl: safeHttpUrl(source.htmlUrl),
-    sourceUrl: source.sourceUrl,
-    feedUrl: feedUrlFor(source, baseUrl),
-    feedId: feedIdFor(source.platform, source.sourceId),
-    role: 'converter',
-    unofficial: true,
-    converter: SERVICE_AUTHOR,
-    entryCount: store.getEventsForSource(source.platform, source.sourceId).length,
-    updatedAt: source.feedUpdatedAt ?? source.updatedAt,
-  }));
+  return sortSources(store.listSources().filter((source) => !hasExternalFeed(source))).map(
+    (source) => ({
+      id: `${source.platform}/${source.sourceId}`,
+      platform: source.platform,
+      sourceId: source.sourceId,
+      title: source.title,
+      websiteUrl: safeHttpUrl(source.htmlUrl),
+      sourceUrl: source.sourceUrl,
+      feedUrl: feedUrlFor(source, baseUrl),
+      feedId: feedIdFor(source.platform, source.sourceId),
+      role: 'converter',
+      unofficial: true,
+      converter: SERVICE_AUTHOR,
+      entryCount: store.getEventsForSource(source.platform, source.sourceId).length,
+      updatedAt: source.feedUpdatedAt ?? source.updatedAt,
+    }),
+  );
 }
 
 export function renderFeedsOpml(feeds: readonly PublicFeedSummary[], title = OPML_TITLE): string {
