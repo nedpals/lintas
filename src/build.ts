@@ -1,10 +1,12 @@
-import { eventId, type OpenAjangEvent } from '@openajang/core';
+import type { OpenAjangEvent } from '@openajang/core';
+import { selectFeedEntries, type FeedEntryInput } from '@openajang/feeds/pure';
 import {
-  formatEventSummary,
-  renderAtomFeed,
-  toUtcSeconds,
-  type FeedEntryInput,
-} from '@openajang/feeds/pure';
+  archiveUrlFor,
+  buildFeedEntryFromRow,
+  feedPathFor,
+  renderBoundedAtomFeed,
+  syncArchivesForSource,
+} from './archive.js';
 import type { MemoryCache } from './cache.js';
 import { DEFAULT_DISCOVERERS, matchSource } from './discover/index.js';
 import { createDiscoverFetch } from './discover/fetch.js';
@@ -18,12 +20,7 @@ import type {
   SourceRef,
 } from './discover/types.js';
 import { asBridgeError, BridgeError } from './errors.js';
-import {
-  authoritativeNativeDocumentUrl,
-  EventReconciler,
-  parseEventProvenance,
-  type EventProvenance,
-} from './events.js';
+import { EventReconciler, type EventProvenance } from './events.js';
 import { feedIdFor, SERVICE_AUTHOR } from './identity.js';
 import { buildConversionProvenanceFromResult, buildConvertedProvenance } from './provenance.js';
 import { resolveUrl as defaultResolveUrl } from './resolver/resolver.js';
@@ -87,6 +84,8 @@ export interface BuiltFeedResult {
   etag: string;
   lastModified: string;
   warnings: string[];
+  prevArchiveUrl?: string | null;
+  archiveCount?: number;
 }
 
 export interface ExternalFeedResult {
@@ -98,10 +97,6 @@ export interface ExternalFeedResult {
 }
 
 export type BuildFeedResult = BuiltFeedResult | ExternalFeedResult;
-
-function feedPathFor(platform: Platform, sourceId: string): string {
-  return `/feeds/${platform}/${sourceId}.atom`;
-}
 
 function sourceInfo(baseUrl: string, ref: SourceRef, source: SourceRow): FeedSourceInfo {
   const feedPath = feedPathFor(ref.platform, ref.sourceId);
@@ -196,6 +191,66 @@ function listingFingerprint(listing: DiscoveredListing): string {
   return fingerprint(parts);
 }
 
+interface FeedEntryCandidate {
+  built: BuiltFeedEntry;
+  entry: FeedEntryInput;
+}
+
+function selectCurrentFeedCandidates(
+  rows: readonly EventRow[],
+  baseUrl: string,
+  platform: Platform,
+  nowDate: Date,
+  maxEventsPerSource: number,
+): FeedEntryCandidate[] {
+  const byInput = new Map<FeedEntryInput, FeedEntryCandidate>();
+  const inputs: FeedEntryInput[] = [];
+  for (const row of rows) {
+    const pair = buildFeedEntryFromRow(baseUrl, platform, row);
+    if (!pair) continue;
+    byInput.set(pair.input, { built: pair.built, entry: pair.input });
+    inputs.push(pair.input);
+  }
+
+  // No recentDays passed: age pruning is opt-in and handled explicitly by RetentionPolicy.
+  const selected = selectFeedEntries(inputs, {
+    now: nowDate,
+    maxEntries: maxEventsPerSource,
+    validate: true,
+  });
+  const candidates: FeedEntryCandidate[] = [];
+  for (const entry of selected.entries) {
+    const candidate = byInput.get(entry);
+    if (candidate) candidates.push(candidate);
+  }
+  return candidates;
+}
+
+function feedConfigFor(sourceDetails: FeedSourceInfo, updatedAt: string) {
+  return {
+    id: sourceDetails.feedId,
+    title: sourceDetails.title,
+    subtitle: `Unofficial OpenAjang feed converted from ${sourceDetails.sourceUrl} by ${SERVICE_AUTHOR}`,
+    updatedAt,
+    selfUrl: sourceDetails.feedUrl,
+    ...(sourceDetails.htmlUrl ? { alternateUrl: sourceDetails.htmlUrl } : {}),
+    author: { name: SERVICE_AUTHOR },
+  };
+}
+
+function latestFeedStamp(
+  feedUpdatedAt: string | null,
+  entries: readonly FeedEntryCandidate[],
+): string {
+  let latestMs = feedUpdatedAt ? Date.parse(feedUpdatedAt) : 0;
+  if (!Number.isFinite(latestMs)) latestMs = 0;
+  for (const item of entries) {
+    const ms = Date.parse(item.built.updated);
+    if (Number.isFinite(ms) && ms > latestMs) latestMs = ms;
+  }
+  return new Date(latestMs).toISOString();
+}
+
 export async function buildFeed(
   rawSourceUrl: unknown,
   deps: BuildFeedDeps,
@@ -215,6 +270,7 @@ export async function buildFeed(
   const nowIso = nowDate.toISOString();
   const nowMs = nowDate.getTime();
   const store = deps.store;
+  const retentionPolicy = resolveRetentionPolicy(deps.retention);
   const discoverFetch = deps.fetchPage ?? createDiscoverFetch(discoverers);
   const resolveEvent =
     deps.resolve ?? ((url: string) => defaultResolveUrl(url, { fetchPage: deps.fetchPage, now }));
@@ -231,6 +287,13 @@ export async function buildFeed(
   });
 
   const storedBefore = store.getEventsForSource(ref.platform, ref.sourceId);
+  const previousArchives = retentionPolicy.archiveEnabled
+    ? store.listArchivesForSource(ref.platform, ref.sourceId)
+    : [];
+  const previousPrevArchiveUrl =
+    previousArchives.length > 0
+      ? archiveUrlFor(baseUrl, ref.platform, ref.sourceId, previousArchives.at(-1)!.seq)
+      : null;
   const schedule = scheduleSourceRefresh(
     source,
     storedBefore.length > 0,
@@ -442,18 +505,106 @@ export async function buildFeed(
             errorPrefix: 'Could not refresh retained event',
           });
         }
-        const retentionPolicy = resolveRetentionPolicy(deps.retention);
         const allRowsAfter = store.getEventsForSource(ref.platform, ref.sourceId);
         const toPrune = selectEventsToPrune(allRowsAfter, nowDate, retentionPolicy, listedKeys);
         if (toPrune.length > 0) {
-          const prunedKeys = new Set(toPrune.map((row) => row.key));
-          store.pruneEvents(ref.platform, ref.sourceId, [...prunedKeys]);
-          const previousUpdates = new Map(storedBefore.map((row) => [row.key, row.entryUpdatedAt]));
-          const kept = allRowsAfter.filter((row) => !prunedKeys.has(row.key));
-          entriesChanged =
-            kept.length !== storedBefore.length ||
-            kept.some((row) => previousUpdates.get(row.key) !== row.entryUpdatedAt);
+          const prunedKeys = toPrune.map((row) => row.key);
+          store.pruneEvents(ref.platform, ref.sourceId, prunedKeys, nowIso);
         }
+
+        const activeRows = store.getEventsForSource(ref.platform, ref.sourceId);
+        const previousSourceInfo = sourceInfo(baseUrl, ref, source);
+        const previousCandidates = selectCurrentFeedCandidates(
+          storedBefore,
+          baseUrl,
+          ref.platform,
+          nowDate,
+          retentionPolicy.maxEventsPerSource,
+        );
+        const previousBounded = renderBoundedAtomFeed({
+          config: feedConfigFor(
+            previousSourceInfo,
+            latestFeedStamp(source.feedUpdatedAt, previousCandidates),
+          ),
+          entries: previousCandidates,
+          maxFeedBytes: retentionPolicy.maxFeedBytes,
+          rfc5005: previousPrevArchiveUrl
+            ? { isArchive: false, prevArchiveUrl: previousPrevArchiveUrl }
+            : undefined,
+          validate: false,
+        });
+
+        const nextSourceInfo: FeedSourceInfo = {
+          ...previousSourceInfo,
+          title: listing.title,
+          htmlUrl: listing.htmlUrl,
+        };
+        const nextCandidates = selectCurrentFeedCandidates(
+          activeRows,
+          baseUrl,
+          ref.platform,
+          nowDate,
+          retentionPolicy.maxEventsPerSource,
+        );
+        const nextStampIso = latestFeedStamp(source.feedUpdatedAt, nextCandidates);
+        let nextPrevArchiveUrl = previousPrevArchiveUrl;
+        let nextBounded = renderBoundedAtomFeed({
+          config: feedConfigFor(nextSourceInfo, nextStampIso),
+          entries: nextCandidates,
+          maxFeedBytes: retentionPolicy.maxFeedBytes,
+          rfc5005: nextPrevArchiveUrl
+            ? { isArchive: false, prevArchiveUrl: nextPrevArchiveUrl }
+            : undefined,
+          validate: false,
+        });
+
+        if (retentionPolicy.archiveEnabled) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const currentEntryKeys = new Set(nextBounded.entries.map((item) => item.built.key));
+            const syncResult = syncArchivesForSource({
+              store,
+              platform: ref.platform,
+              sourceId: ref.sourceId,
+              baseUrl,
+              sourceTitle: listing.title,
+              sourceUrl: ref.sourceUrl,
+              sourceHtmlUrl: listing.htmlUrl,
+              currentEntryKeys,
+              activeRows,
+              policy: retentionPolicy,
+              nowIso,
+            });
+            const resolvedPrevArchiveUrl =
+              syncResult.latestArchiveSeq !== null
+                ? archiveUrlFor(baseUrl, ref.platform, ref.sourceId, syncResult.latestArchiveSeq)
+                : null;
+            if (resolvedPrevArchiveUrl === nextPrevArchiveUrl) break;
+            nextPrevArchiveUrl = resolvedPrevArchiveUrl;
+            const prevCount = nextBounded.entries.length;
+            nextBounded = renderBoundedAtomFeed({
+              config: feedConfigFor(nextSourceInfo, nextStampIso),
+              entries: nextCandidates,
+              maxFeedBytes: retentionPolicy.maxFeedBytes,
+              rfc5005: nextPrevArchiveUrl
+                ? { isArchive: false, prevArchiveUrl: nextPrevArchiveUrl }
+                : undefined,
+              validate: false,
+            });
+            // Adding prev-archive link may trim one more entry under maxFeedBytes;
+            // loop once so the newly trimmed entry is also persisted in the archive.
+            if (nextBounded.entries.length >= prevCount) break;
+          }
+        }
+
+        entriesChanged =
+          nextPrevArchiveUrl !== previousPrevArchiveUrl ||
+          nextBounded.entries.length !== previousBounded.entries.length ||
+          nextBounded.entries.some(
+            (item, index) =>
+              item.built.key !== previousBounded.entries[index]?.built.key ||
+              item.built.updated !== previousBounded.entries[index]?.built.updated,
+          );
+
         outcome = {
           kind: 'listing',
           title: listing.title,
@@ -510,82 +661,46 @@ export async function buildFeed(
   const sourceDetails = sourceInfo(baseUrl, ref, source);
   const rows =
     schedule.kind === 'due' ? store.getEventsForSource(ref.platform, ref.sourceId) : storedBefore;
-  const entries: BuiltFeedEntry[] = [];
-  for (const row of rows) {
-    let document: Record<string, unknown>;
-    try {
-      document = JSON.parse(row.documentJson) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const id = eventId(document as unknown as OpenAjangEvent);
-    const htmlUrl = typeof document.url === 'string' ? document.url : '';
-    if (!id || !htmlUrl) continue;
-    const rawTitle = typeof document.title === 'string' ? document.title : id;
-    const status = typeof document.status === 'string' ? document.status : 'scheduled';
-    const provenance = parseEventProvenance(row.provenanceJson);
-    const documentUrl =
-      authoritativeNativeDocumentUrl(provenance) ??
-      `${baseUrl}/events/${ref.platform}/${row.key}.json`;
-    entries.push({
-      id,
-      key: row.key,
-      documentUrl,
-      htmlUrl,
-      title: status === 'cancelled' ? `Cancelled: ${rawTitle}` : rawTitle,
-      updated: toUtcSeconds(row.entryUpdatedAt),
-      published: toUtcSeconds(row.publishedAt),
-      summary: formatEventSummary(document as unknown as OpenAjangEvent),
-      status,
-      document: document as unknown as OpenAjangEvent,
-    });
-  }
-  entries.sort((left, right) => {
-    const delta = Date.parse(right.updated) - Date.parse(left.updated);
-    if (delta !== 0) return delta;
-    if (left.id !== right.id) return left.id < right.id ? -1 : 1;
-    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
-  });
+  const archives = retentionPolicy.archiveEnabled
+    ? store.listArchivesForSource(ref.platform, ref.sourceId)
+    : [];
+  const prevArchiveUrl =
+    archives.length > 0
+      ? archiveUrlFor(baseUrl, ref.platform, ref.sourceId, archives.at(-1)!.seq)
+      : null;
 
-  let latestMs = source.feedUpdatedAt ? Date.parse(source.feedUpdatedAt) : 0;
-  if (!Number.isFinite(latestMs)) latestMs = 0;
-  for (const entry of entries) {
-    const ms = Date.parse(entry.updated);
-    if (Number.isFinite(ms) && ms > latestMs) latestMs = ms;
-  }
-  const feedUpdatedStamp = new Date(latestMs).toISOString();
-  const atomEntries: FeedEntryInput[] = entries.map((entry) => ({
-    event: entry.document,
-    documentUrl: entry.documentUrl,
-    updatedAt: entry.updated,
-    publishedAt: entry.published,
-    summary: entry.summary,
-  }));
-  const converterSubtitle = `Unofficial OpenAjang feed converted from ${sourceDetails.sourceUrl} by ${SERVICE_AUTHOR}`;
-  const rendered = renderAtomFeed({
-    config: {
-      id: sourceDetails.feedId,
-      title: sourceDetails.title,
-      subtitle: converterSubtitle,
-      updatedAt: feedUpdatedStamp,
-      selfUrl: sourceDetails.feedUrl,
-      ...(sourceDetails.htmlUrl ? { alternateUrl: sourceDetails.htmlUrl } : {}),
-      author: { name: SERVICE_AUTHOR },
-    },
-    entries: atomEntries,
+  const candidates = selectCurrentFeedCandidates(
+    rows,
+    baseUrl,
+    ref.platform,
+    nowDate,
+    retentionPolicy.maxEventsPerSource,
+  );
+  const feedUpdatedStamp = latestFeedStamp(source.feedUpdatedAt, candidates);
+  const bounded = renderBoundedAtomFeed({
+    config: feedConfigFor(sourceDetails, feedUpdatedStamp),
+    entries: candidates,
+    maxFeedBytes: retentionPolicy.maxFeedBytes,
+    rfc5005: prevArchiveUrl ? { isArchive: false, prevArchiveUrl } : undefined,
+    validate: false,
   });
-  const xml = rendered.xml;
-  const feedUpdated = rendered.updatedAt;
+  if (bounded.truncatedByBytes) {
+    const omittedCount = bounded.trimmedEntries.length;
+    warnings.push(
+      `Current feed exceeded maxFeedBytes (${retentionPolicy.maxFeedBytes}); omitted ${omittedCount} oldest ${omittedCount === 1 ? 'entry' : 'entries'}.`,
+    );
+  }
 
   const result: BuiltFeedResult = {
     kind: 'feed',
     source: sourceDetails,
-    updated: feedUpdated,
-    entries,
-    xml,
-    etag: etagFor(xml),
+    updated: bounded.updatedAt,
+    entries: bounded.entries.map((item) => item.built),
+    xml: bounded.xml,
+    etag: etagFor(bounded.xml),
     lastModified: httpDate(feedUpdatedStamp),
     warnings,
+    ...(retentionPolicy.archiveEnabled ? { prevArchiveUrl, archiveCount: archives.length } : {}),
   };
   if (cache) cache.set(cacheKey, result);
   return result;

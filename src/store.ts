@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SourceRef } from './discover/types.js';
+import { nextStamp } from './util.js';
 
 export interface SourceRow {
   platform: SourceRef['platform'];
@@ -14,8 +15,57 @@ export interface SourceRow {
   feedUpdatedAt: string | null;
   externalFeedUrl: string | null;
   lastError: string | null;
+  lastArchiveSeq: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ArchiveRow {
+  platform: SourceRef['platform'];
+  sourceId: string;
+  seq: number;
+  sealed: boolean;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface ArchiveEntryRow {
+  platform: SourceRef['platform'];
+  sourceId: string;
+  archiveSeq: number;
+  eventKey: string;
+  eventId: string;
+  entryUpdatedAt: string;
+  publishedAt: string;
+  documentJson: string;
+  provenanceJson: string | null;
+  archivedAt: string;
+}
+
+export interface ArchiveEntryWrite {
+  eventKey: string;
+  eventId: string;
+  entryUpdatedAt: string;
+  publishedAt: string;
+  documentJson: string;
+  provenanceJson: string | null;
+  archivedAt: string;
+}
+
+export interface NewArchiveWrite {
+  sealed: boolean;
+  updatedAt: string;
+  createdAt: string;
+  entries: readonly ArchiveEntryWrite[];
+}
+
+export interface ArchiveSyncPlan {
+  removeEventKeys?: readonly string[];
+  upsertEntries?: ReadonlyArray<ArchiveEntryWrite & { archiveSeq: number }>;
+  newArchives?: readonly NewArchiveWrite[];
+  sealSeqs?: readonly number[];
+  touchArchives?: ReadonlyArray<{ seq: number; updatedAt: string }>;
+  nowIso?: string;
 }
 
 export interface EventRow {
@@ -79,8 +129,41 @@ function sourceFromRow(row: Record<string, unknown>): SourceRow {
     feedUpdatedAt: row.feed_updated_at === null ? null : String(row.feed_updated_at),
     externalFeedUrl: row.external_feed_url === null ? null : String(row.external_feed_url),
     lastError: row.last_error === null ? null : String(row.last_error),
+    lastArchiveSeq:
+      row.last_archive_seq === null || row.last_archive_seq === undefined
+        ? 0
+        : Number(row.last_archive_seq),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function archiveFromRow(row: Record<string, unknown>): ArchiveRow {
+  return {
+    platform: String(row.platform) as ArchiveRow['platform'],
+    sourceId: String(row.source_id),
+    seq: Number(row.seq),
+    sealed: Number(row.sealed) !== 0,
+    updatedAt: String(row.updated_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+function archiveEntryFromRow(row: Record<string, unknown>): ArchiveEntryRow {
+  return {
+    platform: String(row.platform) as ArchiveEntryRow['platform'],
+    sourceId: String(row.source_id),
+    archiveSeq: Number(row.archive_seq),
+    eventKey: String(row.event_key),
+    eventId: String(row.event_id),
+    entryUpdatedAt: String(row.entry_updated_at),
+    publishedAt: String(row.published_at),
+    documentJson: String(row.document_json),
+    provenanceJson:
+      row.provenance_json === null || row.provenance_json === undefined
+        ? null
+        : String(row.provenance_json),
+    archivedAt: String(row.archived_at),
   };
 }
 
@@ -141,6 +224,7 @@ export class BridgeStore {
         feed_updated_at TEXT,
         external_feed_url TEXT,
         last_error TEXT,
+        last_archive_seq INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (platform, source_id)
@@ -190,7 +274,45 @@ export class BridgeStore {
       );
       CREATE INDEX IF NOT EXISTS event_lookups_url
         ON event_lookups(lookup_url);
+
+      CREATE TABLE IF NOT EXISTS feed_archives (
+        platform TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        sealed INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (platform, source_id, seq),
+        FOREIGN KEY (platform, source_id) REFERENCES sources(platform, source_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS feed_archive_entries (
+        platform TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        archive_seq INTEGER NOT NULL,
+        event_key TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        entry_updated_at TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        document_json TEXT NOT NULL,
+        provenance_json TEXT,
+        archived_at TEXT NOT NULL,
+        PRIMARY KEY (platform, source_id, archive_seq, event_key),
+        FOREIGN KEY (platform, source_id, archive_seq)
+          REFERENCES feed_archives(platform, source_id, seq) ON DELETE CASCADE,
+        FOREIGN KEY (platform, event_key) REFERENCES events(platform, key)
+      );
+      CREATE INDEX IF NOT EXISTS feed_archive_entries_event
+        ON feed_archive_entries(platform, event_key);
+      CREATE INDEX IF NOT EXISTS feed_archive_entries_source_seq
+        ON feed_archive_entries(platform, source_id, archive_seq, entry_updated_at);
     `);
+    const sourceColumns = this.db.prepare('PRAGMA table_info(sources)').all() as Array<{
+      name?: unknown;
+    }>;
+    if (!sourceColumns.some((column) => column.name === 'last_archive_seq')) {
+      this.db.exec('ALTER TABLE sources ADD COLUMN last_archive_seq INTEGER NOT NULL DEFAULT 0;');
+    }
     const columns = this.db.prepare('PRAGMA table_info(events)').all() as Array<{
       name?: unknown;
     }>;
@@ -472,15 +594,342 @@ export class BridgeStore {
     }
   }
 
+  listArchivesForSource(platform: string, sourceId: string): ArchiveRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM feed_archives
+         WHERE platform = ? AND source_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(platform, sourceId) as Record<string, unknown>[];
+    return rows.map(archiveFromRow);
+  }
+
+  getArchive(platform: string, sourceId: string, seq: number): ArchiveRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM feed_archives
+         WHERE platform = ? AND source_id = ? AND seq = ?`,
+      )
+      .get(platform, sourceId, seq) as Record<string, unknown> | undefined;
+    return row ? archiveFromRow(row) : null;
+  }
+
+  getArchiveEntries(platform: string, sourceId: string, seq: number): ArchiveEntryRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM feed_archive_entries
+         WHERE platform = ? AND source_id = ? AND archive_seq = ?
+         ORDER BY entry_updated_at DESC, event_id ASC, event_key ASC`,
+      )
+      .all(platform, sourceId, seq) as Record<string, unknown>[];
+    return rows.map(archiveEntryFromRow);
+  }
+
+  getArchiveEntriesForSource(platform: string, sourceId: string): ArchiveEntryRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM feed_archive_entries
+         WHERE platform = ? AND source_id = ?
+         ORDER BY archive_seq ASC, entry_updated_at DESC, event_id ASC, event_key ASC`,
+      )
+      .all(platform, sourceId) as Record<string, unknown>[];
+    return rows.map(archiveEntryFromRow);
+  }
+
   /**
-   * Deletes the given events and all referencing lookup aliases in one transaction.
-   * Respects `PRAGMA foreign_keys = ON` by clearing `event_lookups` before `events`,
-   * and only removes lookup rows for keys actually owned by `(platform, sourceId)`.
+   * Atomically applies archive changes for a single source:
+   * removes retired/deleted keys, deletes empty archives, updates entries in open
+   * tip archives, seals archives, and allocates monotonic archive `seq` values
+   * from `sources.last_archive_seq`.
    */
-  pruneEvents(platform: string, sourceId: string, keys: readonly string[]): number {
+  syncSourceArchives(platform: string, sourceId: string, plan: ArchiveSyncPlan): ArchiveRow[] {
+    const removeKeys = Array.from(
+      new Set((plan.removeEventKeys ?? []).filter((key) => key.length > 0)),
+    );
+    const upsertEntries = plan.upsertEntries ?? [];
+    const newArchives = plan.newArchives ?? [];
+    const sealSeqs = Array.from(new Set(plan.sealSeqs ?? []));
+    const touchArchives = plan.touchArchives ?? [];
+
+    if (
+      removeKeys.length === 0 &&
+      upsertEntries.length === 0 &&
+      newArchives.length === 0 &&
+      sealSeqs.length === 0 &&
+      touchArchives.length === 0
+    ) {
+      return this.listArchivesForSource(platform, sourceId);
+    }
+
+    const selectAffectedSeqs = this.db.prepare(
+      `SELECT DISTINCT archive_seq FROM feed_archive_entries
+       WHERE platform = ? AND source_id = ? AND event_key = ?`,
+    );
+    const deleteArchiveEntriesByKey = this.db.prepare(
+      `DELETE FROM feed_archive_entries
+       WHERE platform = ? AND source_id = ? AND event_key = ?`,
+    );
+    const countArchiveEntries = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM feed_archive_entries
+       WHERE platform = ? AND source_id = ? AND archive_seq = ?`,
+    );
+    const deleteEmptyArchive = this.db.prepare(
+      `DELETE FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const sealArchive = this.db.prepare(
+      `UPDATE feed_archives SET sealed = 1
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const upsertArchiveEntry = this.db.prepare(
+      `INSERT INTO feed_archive_entries
+        (platform, source_id, archive_seq, event_key, event_id, entry_updated_at,
+         published_at, document_json, provenance_json, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(platform, source_id, archive_seq, event_key)
+       DO UPDATE SET
+         event_id = excluded.event_id,
+         entry_updated_at = excluded.entry_updated_at,
+         published_at = excluded.published_at,
+         document_json = excluded.document_json,
+         provenance_json = excluded.provenance_json,
+         archived_at = excluded.archived_at`,
+    );
+    const getLastSeq = this.db.prepare(
+      'SELECT last_archive_seq FROM sources WHERE platform = ? AND source_id = ?',
+    );
+    const setLastSeq = this.db.prepare(
+      'UPDATE sources SET last_archive_seq = ? WHERE platform = ? AND source_id = ?',
+    );
+    const insertArchive = this.db.prepare(
+      `INSERT INTO feed_archives
+        (platform, source_id, seq, sealed, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const touchArchive = this.db.prepare(
+      `UPDATE feed_archives SET updated_at = ?
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const getArchiveUpdatedAt = this.db.prepare(
+      `SELECT updated_at FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const getPrevLiveSeq = this.db.prepare(
+      `SELECT seq, updated_at FROM feed_archives
+       WHERE platform = ? AND source_id = ?
+       ORDER BY seq DESC LIMIT 1`,
+    );
+    const getPrevLiveSeqBefore = this.db.prepare(
+      `SELECT seq FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq < ?
+       ORDER BY seq DESC LIMIT 1`,
+    );
+    const getNextLiveSeq = this.db.prepare(
+      `SELECT seq, updated_at FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq > ?
+       ORDER BY seq ASC LIMIT 1`,
+    );
+
+    const affectedSeqs = new Set<number>();
+    const explicitlyTouchedSeqs = new Set(touchArchives.map((touch) => touch.seq));
+    const linkOrContentChangedSeqs = new Set<number>();
+    const deletedSeqs: number[] = [];
+    const stampDate = (() => {
+      if (!plan.nowIso) return new Date();
+      const parsed = Date.parse(plan.nowIso);
+      return Number.isFinite(parsed) ? new Date(parsed) : new Date();
+    })();
+
+    const advanceArchiveStamp = (seq: number): void => {
+      if (explicitlyTouchedSeqs.has(seq)) return;
+      const row = getArchiveUpdatedAt.get(platform, sourceId, seq) as
+        | { updated_at: string }
+        | undefined;
+      if (!row) return;
+      const advanced = nextStamp(row.updated_at, stampDate);
+      touchArchive.run(advanced, platform, sourceId, seq);
+      explicitlyTouchedSeqs.add(seq);
+    };
+
+    this.db.exec('BEGIN');
+    try {
+      for (const key of removeKeys) {
+        const rows = selectAffectedSeqs.all(platform, sourceId, key) as Array<{
+          archive_seq: number;
+        }>;
+        for (const row of rows) affectedSeqs.add(Number(row.archive_seq));
+        deleteArchiveEntriesByKey.run(platform, sourceId, key);
+      }
+
+      for (const seq of sealSeqs) {
+        sealArchive.run(platform, sourceId, seq);
+      }
+
+      for (const entry of upsertEntries) {
+        upsertArchiveEntry.run(
+          platform,
+          sourceId,
+          entry.archiveSeq,
+          entry.eventKey,
+          entry.eventId,
+          entry.entryUpdatedAt,
+          entry.publishedAt,
+          entry.documentJson,
+          entry.provenanceJson,
+          entry.archivedAt,
+        );
+      }
+
+      const validNewArchives = newArchives.filter((archive) => archive.entries.length > 0);
+      if (validNewArchives.length > 0) {
+        // The previously-last live archive gains a next-archive link once new archives are appended.
+        const prevTip = getPrevLiveSeq.get(platform, sourceId) as
+          | { seq: number; updated_at: string }
+          | undefined;
+        if (prevTip) {
+          linkOrContentChangedSeqs.add(Number(prevTip.seq));
+        }
+        const seqRow = getLastSeq.get(platform, sourceId) as
+          | { last_archive_seq: number }
+          | undefined;
+        let nextSeq = seqRow ? Number(seqRow.last_archive_seq) : 0;
+        for (const archive of validNewArchives) {
+          nextSeq += 1;
+          insertArchive.run(
+            platform,
+            sourceId,
+            nextSeq,
+            archive.sealed ? 1 : 0,
+            archive.updatedAt,
+            archive.createdAt,
+          );
+          for (const entry of archive.entries) {
+            upsertArchiveEntry.run(
+              platform,
+              sourceId,
+              nextSeq,
+              entry.eventKey,
+              entry.eventId,
+              entry.entryUpdatedAt,
+              entry.publishedAt,
+              entry.documentJson,
+              entry.provenanceJson,
+              entry.archivedAt,
+            );
+          }
+        }
+        setLastSeq.run(nextSeq, platform, sourceId);
+      }
+
+      for (const touch of touchArchives) {
+        touchArchive.run(touch.updatedAt, platform, sourceId, touch.seq);
+      }
+
+      for (const seq of affectedSeqs) {
+        const countRow = countArchiveEntries.get(platform, sourceId, seq) as { cnt: number };
+        if (Number(countRow.cnt) === 0) {
+          deleteEmptyArchive.run(platform, sourceId, seq);
+          deletedSeqs.push(seq);
+          linkOrContentChangedSeqs.delete(seq);
+        } else {
+          // Partially pruned archive changed contents; advance updated_at so Last-Modified updates.
+          linkOrContentChangedSeqs.add(seq);
+        }
+      }
+
+      for (const deletedSeq of deletedSeqs) {
+        const nextLive = getNextLiveSeq.get(platform, sourceId, deletedSeq) as
+          | { seq: number; updated_at: string }
+          | undefined;
+        if (nextLive) {
+          // Its prev-archive link changed (or became null).
+          linkOrContentChangedSeqs.add(Number(nextLive.seq));
+        }
+        const prevLive = getPrevLiveSeqBefore.get(platform, sourceId, deletedSeq) as
+          | { seq: number }
+          | undefined;
+        if (prevLive) {
+          // Its next-archive link changed (or became null).
+          linkOrContentChangedSeqs.add(Number(prevLive.seq));
+        }
+      }
+
+      for (const seq of linkOrContentChangedSeqs) {
+        advanceArchiveStamp(seq);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Preserve the original failure if rollback cannot run.
+      }
+      throw error;
+    }
+    return this.listArchivesForSource(platform, sourceId);
+  }
+
+  /**
+   * Deletes the given events and all referencing archive entries and lookup aliases
+   * in one transaction. Respects `PRAGMA foreign_keys = ON` by clearing
+   * `feed_archive_entries` and `event_lookups` before `events`, deleting any
+   * `feed_archives` rows that become empty, and only removing rows for keys
+   * actually owned by `(platform, sourceId)`.
+   */
+  pruneEvents(
+    platform: string,
+    sourceId: string,
+    keys: readonly string[],
+    nowIso?: string,
+  ): number {
     const uniqueKeys = Array.from(new Set(keys.filter((key) => key.length > 0)));
     if (uniqueKeys.length === 0) return 0;
 
+    const selectAffectedArchiveSeqs = this.db.prepare(
+      `SELECT DISTINCT fae.archive_seq
+       FROM feed_archive_entries fae
+       WHERE fae.platform = ? AND fae.source_id = ? AND fae.event_key = ?
+         AND EXISTS (
+           SELECT 1 FROM events
+           WHERE platform = ? AND source_id = ? AND key = ?
+         )`,
+    );
+    const deleteOwnedArchiveEntries = this.db.prepare(
+      `DELETE FROM feed_archive_entries
+       WHERE platform = ? AND source_id = ? AND event_key = ?
+         AND EXISTS (
+           SELECT 1 FROM events
+           WHERE platform = ? AND source_id = ? AND key = ?
+         )`,
+    );
+    const countArchiveEntries = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM feed_archive_entries
+       WHERE platform = ? AND source_id = ? AND archive_seq = ?`,
+    );
+    const deleteEmptyArchive = this.db.prepare(
+      `DELETE FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const getArchiveUpdatedAt = this.db.prepare(
+      `SELECT updated_at FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const touchArchive = this.db.prepare(
+      `UPDATE feed_archives SET updated_at = ?
+       WHERE platform = ? AND source_id = ? AND seq = ?`,
+    );
+    const getNextLiveSeq = this.db.prepare(
+      `SELECT seq FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq > ?
+       ORDER BY seq ASC LIMIT 1`,
+    );
+    const getPrevLiveSeq = this.db.prepare(
+      `SELECT seq FROM feed_archives
+       WHERE platform = ? AND source_id = ? AND seq < ?
+       ORDER BY seq DESC LIMIT 1`,
+    );
     const deleteOwnedEventLookups = this.db.prepare(
       `DELETE FROM event_lookups
        WHERE platform = ? AND event_key = ?
@@ -493,13 +942,59 @@ export class BridgeStore {
       'DELETE FROM events WHERE platform = ? AND source_id = ? AND key = ?',
     );
 
+    const affectedArchiveSeqs = new Set<number>();
+    const changedArchiveSeqs = new Set<number>();
+    const deletedArchiveSeqs: number[] = [];
+    const stampDate = (() => {
+      if (!nowIso) return new Date();
+      const parsed = Date.parse(nowIso);
+      return Number.isFinite(parsed) ? new Date(parsed) : new Date();
+    })();
     let deleted = 0;
     this.db.exec('BEGIN');
     try {
       for (const key of uniqueKeys) {
+        const archiveRows = selectAffectedArchiveSeqs.all(
+          platform,
+          sourceId,
+          key,
+          platform,
+          sourceId,
+          key,
+        ) as Array<{ archive_seq: number }>;
+        for (const row of archiveRows) affectedArchiveSeqs.add(Number(row.archive_seq));
+        deleteOwnedArchiveEntries.run(platform, sourceId, key, platform, sourceId, key);
         deleteOwnedEventLookups.run(platform, key, platform, sourceId, key);
         const result = deleteEvent.run(platform, sourceId, key);
         deleted += Number(result.changes);
+      }
+      for (const seq of affectedArchiveSeqs) {
+        const countRow = countArchiveEntries.get(platform, sourceId, seq) as { cnt: number };
+        if (Number(countRow.cnt) === 0) {
+          deleteEmptyArchive.run(platform, sourceId, seq);
+          deletedArchiveSeqs.push(seq);
+          changedArchiveSeqs.delete(seq);
+        } else {
+          changedArchiveSeqs.add(seq);
+        }
+      }
+      for (const deletedSeq of deletedArchiveSeqs) {
+        const nextLive = getNextLiveSeq.get(platform, sourceId, deletedSeq) as
+          | { seq: number }
+          | undefined;
+        if (nextLive) changedArchiveSeqs.add(Number(nextLive.seq));
+        const prevLive = getPrevLiveSeq.get(platform, sourceId, deletedSeq) as
+          | { seq: number }
+          | undefined;
+        if (prevLive) changedArchiveSeqs.add(Number(prevLive.seq));
+      }
+      for (const seq of changedArchiveSeqs) {
+        const row = getArchiveUpdatedAt.get(platform, sourceId, seq) as
+          | { updated_at: string }
+          | undefined;
+        if (row) {
+          touchArchive.run(nextStamp(row.updated_at, stampDate), platform, sourceId, seq);
+        }
       }
       this.db.exec('COMMIT');
       return deleted;

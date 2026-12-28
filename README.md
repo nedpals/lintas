@@ -30,8 +30,9 @@ Lintas hosts the converted JSON documents linked from each feed entry, so the fe
 | `GET /feeds.opml` | All stored feeds as an OPML 2.0 subscription list (`lintas-feeds.opml`). |
 | `GET /feed?source=<url>` | Validates the source URL, stores the source mapping, and returns `301` to its canonical feed URL. |
 | `GET /feed/<target-url>` | Same as `/feed?source=`, using an appended source URL. Accepts a raw or percent-encoded public URL, preserves its query string, and returns `301` to the canonical feed. Example: `https://lintas.example/feed/https://luma.com/citytech`. |
-| `GET`, `HEAD` `/feeds/<platform>/<source-id>.atom` | Canonical Atom feed for a stored source. Supports `ETag`, `Last-Modified`, `If-None-Match`, and `If-Modified-Since`. Returns `302` to the site's own feed when a website source publishes `/events.atom`. |
-| `GET`, `HEAD` `/events/<platform>/<key>.json` | Hosted OpenAjang event document referenced by the feed entry's typed `application/vnd.openajang+json` alternate link. Supports the same validators and returns `410 Gone` for retired, superseded identities. |
+| `GET`, `HEAD` `/feeds/<platform>/<source-id>.atom` | Canonical Atom feed for a stored source. Supports `ETag`, `Last-Modified`, `If-None-Match`, and `If-Modified-Since`. Includes an RFC 5005 `prev-archive` link when `ARCHIVE_ENABLED=true` and older entries are archived. Returns `302` to the site's own feed when a website source publishes `/events.atom`. |
+| `GET`, `HEAD` `/feeds/<platform>/<source-id>/archive/<seq>.atom` | Opt-in RFC 5005 §4 archived Atom feed document (`<fh:archive/>`, `current`, `prev-archive`, and `next-archive`). Supports `ETag`, `Last-Modified`, `If-None-Match`, and `If-Modified-Since`. Returns `404` when archive mode is disabled, the source or sequence is unknown, or the archive expired under retention. |
+| `GET`, `HEAD` `/events/<platform>/<key>.json` | Hosted OpenAjang event document referenced by the feed entry's typed `application/vnd.openajang+json` alternate link. Supports the same validators. Returns `404 Not Found` when unknown or pruned by retention, and `410 Gone` for retired, superseded identities. |
 | `GET /healthz` | Returns `{"status":"ok"}`. Never requires a key. |
 | `POST /admin/refresh` | Forces discovery and re-resolution for a source. Pass `?source=<url>`, `?url=<url>`, or a JSON body with `"sourceUrl"`, `"source"`, or `"url"`. Requires `Authorization: Bearer <key>` when `API_KEYS` is set. |
 | `POST /admin/refresh-all` | Refreshes stored sources with bounded concurrency (`REFRESH_CONCURRENCY`, default `2`). Refreshes only sources due per the 15-minute listing TTL unless `?force=true` or JSON body `{"force":true}` is passed. Requires `Authorization: Bearer <key>` when `API_KEYS` is set. |
@@ -104,23 +105,54 @@ For Meetup sources, each Event ID is `urn:lintas:meetup:event:<id>` using Meetup
 
 For ICS sources, each Event ID is `urn:lintas:ics:<32 hex chars>` derived from a SHA-256 hash of the source URL and the `VEVENT` UID. Opaque (non-URI) `VEVENT` UIDs are also recorded under `extensions["xyz.nedpals.lintas:ics-uid-v1"]`. The calendar's `URL` property stays the human Event URL when present; otherwise the event URL falls back to the calendar URL.
 
-## Retention
+## Retention and historical archives
 
-Retention is bounded per source to keep Atom feeds and the SQLite database from growing without limit. Defaults are `MAX_EVENTS_PER_SOURCE=100` and `PAST_EVENT_RETENTION_DAYS=90`. Entries are ordered by entry `updated`, newest first, with Event ID as a deterministic tie-breaker.
+Lintas uses count and storage limits by default, with optional RFC 5005 §4 Archived Feeds for overflow entries and explicit opt-in age expiry. This matches `openajang#91` and `@openajang/feeds@0.1.0-rc.9`: a sparse calendar with events from several years ago keeps those entries until it exceeds its entry or byte budget.
 
-During each due listing refresh, pruning runs in two phases right after reconciling listed and retained events:
+### Why RFC 5005 §4 archived feeds
 
-1. Age pruning deletes only unlisted past events whose effective end time (preferring `ends_at`, falling back to `starts_at`, treating date-only `YYYY-MM-DD` values conservatively as end of UTC day) and last `entry_updated_at` are both strictly older than `PAST_EVENT_RETENTION_DAYS`.
-2. Hard count cap evicts the safest events first when a source still exceeds `MAX_EVENTS_PER_SOURCE`: past before upcoming, ongoing, or postponed, unlisted before listed, oldest first, with deterministic tie-breakers (`entry_updated_at`, `identity`, `key`).
+RFC 5005 defines two ways to split a feed: §3 Paged Feeds and §4 Archived Feeds. §3 pages shift as new entries arrive, so a consumer traversing pages during an update can skip or repeat entries. §4 uses a bounded current feed plus stable archived documents marked with `<fh:archive/>` and linked with `prev-archive`, `next-archive`, and `current`. Once an archive page is sealed, its contents stay fixed.
 
-Protection rules prevent churn and preserve subscriber-visible updates:
+### Three retention layers
 
-- Past events still present in the upstream listing are not age-pruned, avoiding delete-and-rediscover churn on every refresh.
-- Upcoming, ongoing, postponed, unparseable-date, and same-day date-only events are never age-pruned.
-- Cancelled events remain in the feed, and the JSON endpoint returns `200 OK` with `status: "cancelled"`. The Atom title is prefixed with `Cancelled: ` and the summary starts with `CANCELLED.`. Lintas never uses `410 Gone` for a cancellation. Because age pruning checks `entry_updated_at`, recently cancelled or updated events remain in the feed for the full retention window so intermittent subscribers receive them.
-- Events that disappear from a later listing stay with their last valid document and previous entry state until eligible for pruning.
+Retention is split across three separate controls:
 
-Deletions run inside a SQLite transaction that clears `event_lookups` before `events` to satisfy `PRAGMA foreign_keys = ON`. When pruning changes the published entries, the feed's `feed_updated_at`, Atom `<updated>`, and `Last-Modified` advance and the `ETag` changes. An entry discovered and evicted during the same refresh leaves the validators unchanged when the published entries are identical.
+1. Current feed entry selection: `MAX_EVENTS_PER_SOURCE` (default `100`) limits how many entries appear in `/feeds/<platform>/<source-id>.atom`. Lintas selects entries count-first through `@openajang/feeds` `selectFeedEntries`, ordered newest `updated` first with Event ID as a tie-breaker. If the rendered Atom XML still exceeds `MAX_FEED_BYTES` (default `2097152`), Lintas trims the oldest entries from the tail and records a build warning.
+2. Historical entry retention and opt-in archives: When `ARCHIVE_ENABLED=false` (the default), overflow entries are pruned after the refresh. When `ARCHIVE_ENABLED=true`, Lintas stores overflow entries in SQLite archive snapshots up to `ARCHIVE_MAX_EVENTS_PER_SOURCE` (default `1000`), split by `ARCHIVE_PAGE_SIZE` (defaults to `MAX_EVENTS_PER_SOURCE`) and `MAX_FEED_BYTES`. A single event larger than `MAX_FEED_BYTES` stays on its own archive page rather than being deleted. Setting `PAST_EVENT_RETENTION_DAYS` to a positive integer turns on opt-in age expiry for unlisted past events whose effective end time (`ends_at`, falling back to `starts_at`, treating `YYYY-MM-DD` as end of UTC day) and `entry_updated_at` are both strictly older than the cutoff. Leaving it unset, empty, or `0` disables age pruning.
+3. Hosted OpenAjang document retention: `/events/<platform>/<key>.json` stays resolvable for every event retained in the current feed or any live archive. When pruning removes an event, a single SQLite transaction removes matching rows from `feed_archive_entries` and `event_lookups` before deleting from `events`, and drops any archive page left empty so live archives never link to deleted JSON documents.
+
+When a refresh still exceeds its persisted cap (`ARCHIVE_MAX_EVENTS_PER_SOURCE` when archiving is enabled, `MAX_EVENTS_PER_SOURCE` when disabled), Lintas evicts past events before upcoming, ongoing, or postponed events, and unlisted events before listed events, oldest first. Tie-breakers are `entry_updated_at`, `identity`, and `key`.
+
+### Upstream discovery limits vs downstream archiving
+
+RFC 5005 archiving stores only events Lintas discovered and retained. It does not guarantee complete upstream history:
+
+- Luma stops after 5 API pages of upcoming calendar events, or 5 API pages per period (`future` and `past`) for user profiles.
+- Bevy reads only the first page of upcoming and past events in the chapter payload.
+- Meetup reads `/events/ical/` and merges extra entries from `/events/` HTML.
+- Facebook events tabs are best effort and often hit login walls.
+
+Events that disappear from a later listing or fail live re-resolution keep their last valid document and status. Lintas does not treat upstream disappearance as cancellation or invent missing history.
+
+### Late updates, cancellations, and withdrawal semantics
+
+- Feed omission, record pruning, and archive expiration never mean an organizer cancelled an event. Pruned JSON URLs and expired or disabled archive URLs return `404 Not Found`.
+- `410 Gone` applies strictly to retired identities where a listing URL later resolved to a new Event ID.
+- Cancelled events stay `200 OK` at `/events/<platform>/<key>.json` with `status: "cancelled"`. Their Atom title starts with `Cancelled: ` and their summary starts with `CANCELLED.`.
+- When an event in a sealed archive receives a late detail change or cancellation, the updated entry reappears at the top of the current feed while the sealed archive keeps its earlier snapshot and `ETag`.
+
+Because age pruning checks both effective end time and `entry_updated_at`, recently updated or cancelled events stay available for the full configured window when `PAST_EVENT_RETENTION_DAYS` is set. Past events still present in the upstream listing are skipped by age pruning to avoid delete-and-rediscover churn. Upcoming, ongoing, postponed, unparseable-date, and same-day date-only events are skipped by age pruning.
+
+When pruning or archiving changes the published current feed or its `prev-archive` link, `feed_updated_at`, Atom `<updated>`, `Last-Modified`, and `ETag` update. An event discovered and evicted within the same refresh leaves those validators unchanged when the published entries match.
+
+### Consumer backfill and incremental refresh
+
+A standard Atom and RFC 5005 consumer can read Lintas using standard HTTP:
+
+1. For initial backfill, fetch `/feeds/<platform>/<source-id>.atom` and follow each `<link rel="prev-archive">` until none remains. Check `<fh:archive/>` and matching feed `<id>` values, and guard against cycles or excessive page counts.
+2. Deduplicate entries across the current feed and archives by effective Event ID, keeping the newest `updated` value so late revisions or cancellations win over older sealed snapshots.
+3. Hydrate each entry's typed `application/vnd.openajang+json` alternate link.
+4. For routine polling, send `If-None-Match` or `If-Modified-Since` to the current feed URL only. Unchanged responses return `304 Not Modified`, and new or revised entries appear in the current feed without re-fetching sealed archives.
 
 ## Persistence and deployment
 
@@ -147,8 +179,12 @@ Environment variables:
 | `TRUST_PROXY` | Set to `true` only behind a proxy that appends or overwrites `X-Forwarded-For` and sets `X-Forwarded-Host`/`Proto`. Lintas then uses the rightmost forwarded IP and forwarded origin. Defaults to `false`, using the socket address and request origin. |
 | `RATE_LIMIT_MAX` | Requests per IP per window. Defaults to `120`. |
 | `RATE_LIMIT_WINDOW_MS` | Rate limit window in milliseconds. Defaults to `60000`. |
-| `MAX_EVENTS_PER_SOURCE` | Maximum events retained per source after a due listing refresh. Defaults to `100`. |
-| `PAST_EVENT_RETENTION_DAYS` | Retention window in days for unlisted past events and recently updated/cancelled entries. Defaults to `90`. |
+| `MAX_EVENTS_PER_SOURCE` | Maximum entries published in the current Atom feed per source. Defaults to `100`. |
+| `PAST_EVENT_RETENTION_DAYS` | Optional positive integer opt-in age expiry in days for unlisted past events and recently updated/cancelled entries. Unset, empty, or `0` disables age pruning. |
+| `ARCHIVE_ENABLED` | Set to `true` to store overflow entries in RFC 5005 §4 archived Atom feed pages. Defaults to `false`. |
+| `ARCHIVE_MAX_EVENTS_PER_SOURCE` | Maximum events stored per source across the current feed and archives when `ARCHIVE_ENABLED=true`. Defaults to `1000` (clamped to at least `MAX_EVENTS_PER_SOURCE`). |
+| `ARCHIVE_PAGE_SIZE` | Maximum entries per archived Atom page. Unset, empty, or `0` defaults to `MAX_EVENTS_PER_SOURCE`. |
+| `MAX_FEED_BYTES` | Maximum UTF-8 byte size for current feeds and newly written archived Atom feed pages. Defaults to `2097152`. |
 | `REFRESH_INTERVAL_MS` | Optional positive integer interval in milliseconds for the in-process periodic refresh scheduler. Unset or `0` disables the timer. |
 | `REFRESH_CONCURRENCY` | Maximum concurrent source refreshes for `POST /admin/refresh-all` and the periodic scheduler. Defaults to `2`, clamped to `1..8`. |
 

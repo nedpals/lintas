@@ -12,14 +12,14 @@ importers:
         specifier: 2.1.6
         version: 2.1.6(hono@4.13.16)
       '@openajang/core':
-        specifier: 0.1.0-rc.8
-        version: 0.1.0-rc.8
+        specifier: 0.1.0-rc.9
+        version: 0.1.0-rc.9
       '@openajang/feeds':
-        specifier: 0.1.0-rc.8
-        version: 0.1.0-rc.8
+        specifier: 0.1.0-rc.9
+        version: 0.1.0-rc.9
       '@openajang/resolver':
-        specifier: 0.1.0-rc.8
-        version: 0.1.0-rc.8
+        specifier: 0.1.0-rc.9
+        version: 0.1.0-rc.9
       cheerio:
         specifier: 1.1.2
         version: 1.1.2
@@ -285,16 +285,16 @@ packages:
     peerDependencies:
       hono: ^4 || ^5.0.0-0
 
-  '@openajang/core@0.1.0-rc.8':
-    resolution: {integrity: sha512-Ms5QE7xNymr2NS3rFi8b8FapFaNmdAJnhAKRFzYmMZ58bJ41LxSK34l6ySnXiRvyA7rH/JP+evfAVQFke9W1hA==}
+  '@openajang/core@0.1.0-rc.9':
+    resolution: {integrity: sha512-dGYUQ2C4T3l05lHuvCGAZthe0OFbD/4CIcZJ4saEq2ji+JYYQf2bYxFayc2H7gICfdnQ2QeruTjaaoTVOIY8cQ==}
     engines: {node: '>=22'}
 
-  '@openajang/feeds@0.1.0-rc.8':
-    resolution: {integrity: sha512-a6RlxYKcn7Qh/20wYTLH7/14jEhRPOTvtNnhv6sZc3FkgZpuN+39s6zYpHFYLhSqUafEI4Oby4YJT+kSA+VqqQ==}
+  '@openajang/feeds@0.1.0-rc.9':
+    resolution: {integrity: sha512-htM5GHQpweaoHEfj8GCrOYBmji3hSqutKCl0gJ06fsLx3Xjqaw0E5fqQDrVMbqyNPBsJ18pfSjJ40Ej7kKah0A==}
     engines: {node: '>=22'}
 
-  '@openajang/resolver@0.1.0-rc.8':
-    resolution: {integrity: sha512-mxXHNDEh4jODFQN2OQCd8H3ZFBrbmrTgE3RTO9yRKv90CsHbFOTl4mgonIpyO0GF2uea60y+2CPAjXHO7HxIwg==}
+  '@openajang/resolver@0.1.0-rc.9':
+    resolution: {integrity: sha512-YuSh35Or6u6avNTmCJDHUa2VR5aaJtRvGur0rfFPyNRG0GfhdihgfB7v6BKBhaTa6lctrIn0Esj4U9NfUNqHsw==}
     engines: {node: '>=22'}
 
   '@rgrove/parse-xml@5.1.0':
@@ -584,22 +584,22 @@ snapshots:
     dependencies:
       hono: 4.13.16
 
-  '@openajang/core@0.1.0-rc.8':
+  '@openajang/core@0.1.0-rc.9':
     dependencies:
       bcp-47: 2.1.2
       ipaddr.js: 2.5.0
       unicode-case-folding: 1.1.2
 
-  '@openajang/feeds@0.1.0-rc.8':
+  '@openajang/feeds@0.1.0-rc.9':
     dependencies:
-      '@openajang/core': 0.1.0-rc.8
-      '@openajang/resolver': 0.1.0-rc.8
+      '@openajang/core': 0.1.0-rc.9
+      '@openajang/resolver': 0.1.0-rc.9
       '@rgrove/parse-xml': 5.1.0
       ipaddr.js: 2.5.0
 
-  '@openajang/resolver@0.1.0-rc.8':
+  '@openajang/resolver@0.1.0-rc.9':
     dependencies:
-      '@openajang/core': 0.1.0-rc.8
+      '@openajang/core': 0.1.0-rc.9
       ipaddr.js: 2.5.0
       parse5: 8.1.1
 

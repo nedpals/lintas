@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { eventId, validateSafe } from '@openajang/core';
 import { parseAtomFeed } from '@openajang/feeds/pure';
+import { buildArchiveFeed, FH_NAMESPACE } from '../src/archive.js';
 import { buildFeed, EVENT_TTL_MS, eventJsonFor, LISTING_TTL_MS } from '../src/build.js';
 import { MemoryCache } from '../src/cache.js';
 import { EventReconciler } from '../src/events.js';
@@ -1271,6 +1272,488 @@ test('retention pruning advances feedUpdatedAt, ETag, and Last-Modified while un
     assert.equal(capped.xml, pruned.xml);
     assert.equal(capped.etag, pruned.etag);
     assert.equal(capped.lastModified, pruned.lastModified);
+  } finally {
+    store.close();
+  }
+});
+
+interface SyntheticIcsEvent {
+  uid: string;
+  start: string;
+  end: string;
+  summary: string;
+  status?: 'CONFIRMED' | 'CANCELLED';
+  description?: string;
+}
+
+function makeIcsCalendar(name: string, events: readonly SyntheticIcsEvent[]): string {
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Test//Archive//EN',
+    `X-WR-CALNAME:${name}`,
+  ];
+  for (const event of events) {
+    lines.push(
+      'BEGIN:VEVENT',
+      `UID:${event.uid}`,
+      'DTSTAMP:20261103T120000Z',
+      `DTSTART:${event.start}`,
+      `DTEND:${event.end}`,
+      `SUMMARY:${event.summary}`,
+      ...(event.status ? [`STATUS:${event.status}`] : []),
+      ...(event.description ? [`DESCRIPTION:${event.description}`] : []),
+      'LOCATION:Hall A, Davao City, PH',
+      'ORGANIZER;CN=Community:mailto:org@example.org',
+      `URL:https://example.org/events/${encodeURIComponent(event.uid)}`,
+      'END:VEVENT',
+    );
+  }
+  lines.push('END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
+test('sparse multi-year source retains old past events by default without age pruning', async () => {
+  const store = new BridgeStore(':memory:');
+  try {
+    const clock = makeClock('2026-11-03T12:00:00.000Z');
+    let ics = makeIcsCalendar('Sparse Multi-Year', [
+      {
+        uid: 'evt-2023@example.org',
+        start: '20230501T100000Z',
+        end: '20230501T120000Z',
+        summary: 'Annual Gathering 2023',
+      },
+      {
+        uid: 'evt-2026@example.org',
+        start: '20261110T100000Z',
+        end: '20261110T120000Z',
+        summary: 'Annual Gathering 2026',
+      },
+    ]);
+    const deps = {
+      store,
+      publicBaseUrl: BASE,
+      now: clock.now,
+      fetchPage: async (url: string) => ({
+        html: ics,
+        finalUrl: url,
+        contentType: 'text/calendar',
+      }),
+    };
+
+    const first = await buildFeed('https://example.org/sparse.ics', deps);
+    assert.equal(first.kind, 'feed');
+    if (first.kind !== 'feed') return;
+    assert.equal(first.entries.length, 2);
+
+    // Drop the 2023 event from upstream and jump 400 days forward; default policy disables age pruning.
+    ics = makeIcsCalendar('Sparse Multi-Year', [
+      {
+        uid: 'evt-2026@example.org',
+        start: '20261110T100000Z',
+        end: '20261110T120000Z',
+        summary: 'Annual Gathering 2026',
+      },
+    ]);
+    clock.advance(400 * 86_400_000);
+    const later = await buildFeed('https://example.org/sparse.ics', deps);
+    assert.equal(later.kind, 'feed');
+    if (later.kind !== 'feed') return;
+    assert.equal(later.entries.length, 2);
+    assert.ok(later.entries.some((entry) => entry.title === 'Annual Gathering 2023'));
+    assert.equal(later.xml.includes('fh:archive'), false);
+    assert.equal(later.xml.includes('prev-archive'), false);
+  } finally {
+    store.close();
+  }
+});
+
+test('archiveEnabled emits valid RFC 5005 archives, keeps sealed archives immutable on cancellation, and avoids dangling links', async () => {
+  const store = new BridgeStore(':memory:');
+  try {
+    const clock = makeClock('2026-11-01T12:00:00.000Z');
+    const sourceUrl = 'https://example.org/archive-cal.ics';
+    const events: SyntheticIcsEvent[] = [];
+    let ics = '';
+    const retention = {
+      maxEventsPerSource: 2,
+      archiveEnabled: true,
+      archivePageSize: 2,
+      maxStoredEventsPerSource: 20,
+    };
+    const deps = {
+      store,
+      publicBaseUrl: BASE,
+      now: clock.now,
+      retention,
+      fetchPage: async (url: string) => ({
+        html: ics,
+        finalUrl: url,
+        contentType: 'text/calendar',
+      }),
+    };
+
+    const addEvent = (index: number, daysAhead: number, overrides?: Partial<SyntheticIcsEvent>) => {
+      const start = new Date(Date.parse('2027-01-01T10:00:00Z') + daysAhead * 86_400_000);
+      const end = new Date(start.getTime() + 2 * 3_600_000);
+      const fmt = (d: Date) => `${d.toISOString().replace(/[-:]/g, '').slice(0, 15)}Z`;
+      events.push({
+        uid: `evt-${index}@example.org`,
+        start: fmt(start),
+        end: fmt(end),
+        summary: `Archive Event ${index}`,
+        ...overrides,
+      });
+      ics = makeIcsCalendar('Archive Test Calendar', events);
+    };
+
+    // Add 6 events in distinct steps so overflow fills Archive #1 (sealed, 2), Archive #2 (sealed, 2), and Current (2).
+    addEvent(1, 1);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+
+    addEvent(2, 2);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+
+    addEvent(3, 3);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+
+    addEvent(4, 4);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+
+    addEvent(5, 5);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+
+    addEvent(6, 6);
+    clock.advance(60_000);
+    const current = await buildFeed(sourceUrl, { ...deps, force: true });
+    assert.equal(current.kind, 'feed');
+    if (current.kind !== 'feed') return;
+
+    assert.equal(current.entries.length, 2);
+    assert.deepEqual(
+      current.entries.map((entry) => entry.title),
+      ['Archive Event 6', 'Archive Event 5'],
+    );
+    assert.equal(current.xml.includes('xmlns:fh='), false);
+    assert.equal(current.xml.includes('<fh:archive/>'), false);
+    assert.equal(current.archiveCount, 2);
+    assert.equal(
+      current.prevArchiveUrl,
+      `${BASE}/feeds/ics/${current.source.sourceId}/archive/2.atom`,
+    );
+    assert.ok(
+      current.xml.includes(
+        `<link rel="prev-archive" type="application/atom+xml" href="${current.prevArchiveUrl}"/>`,
+      ),
+    );
+
+    // parseAtomFeed parses current feed with zero errors and zero warnings.
+    const parsedCurrent = parseAtomFeed(current.xml, { feedUrl: current.source.feedUrl });
+    assert.equal(parsedCurrent.issues.length, 0);
+    assert.equal(parsedCurrent.entries.length, 2);
+
+    // Serving stored events (not due) keeps prev-archive link and exact XML.
+    const cachedServe = await buildFeed(sourceUrl, deps);
+    assert.equal(cachedServe.kind, 'feed');
+    if (cachedServe.kind !== 'feed') return;
+    assert.equal(cachedServe.xml, current.xml);
+    assert.equal(cachedServe.prevArchiveUrl, current.prevArchiveUrl);
+
+    // buildArchiveFeed returns not_found when archiveEnabled is false or seq is missing.
+    assert.equal(
+      buildArchiveFeed(store, 'ics', current.source.sourceId, 1, BASE, { archiveEnabled: false })
+        .kind,
+      'not_found',
+    );
+    assert.equal(
+      buildArchiveFeed(store, 'ics', current.source.sourceId, 99, BASE, retention).kind,
+      'not_found',
+    );
+
+    const archive1 = buildArchiveFeed(store, 'ics', current.source.sourceId, 1, BASE, retention);
+    const archive2 = buildArchiveFeed(store, 'ics', current.source.sourceId, 2, BASE, retention);
+    assert.equal(archive1.kind, 'archive');
+    assert.equal(archive2.kind, 'archive');
+    if (archive1.kind !== 'archive' || archive2.kind !== 'archive') return;
+
+    assert.equal(archive1.sealed, true);
+    assert.equal(archive2.sealed, true);
+    assert.equal(archive1.prevArchiveUrl, null);
+    assert.equal(archive1.nextArchiveUrl, archive2.archiveUrl);
+    assert.equal(archive2.prevArchiveUrl, archive1.archiveUrl);
+    assert.equal(archive2.nextArchiveUrl, null); // Never points to current.
+    assert.ok(archive1.xml.includes(`xmlns:fh="${FH_NAMESPACE}"`));
+    assert.ok(archive1.xml.includes('<fh:archive/>'));
+    assert.ok(
+      archive1.xml.includes(
+        `<link rel="current" type="application/atom+xml" href="${current.source.feedUrl}"/>`,
+      ),
+    );
+    assert.ok(
+      archive1.xml.includes(
+        `<link rel="next-archive" type="application/atom+xml" href="${archive2.archiveUrl}"/>`,
+      ),
+    );
+    assert.ok(
+      archive2.xml.includes(
+        `<link rel="prev-archive" type="application/atom+xml" href="${archive1.archiveUrl}"/>`,
+      ),
+    );
+    assert.equal(archive2.xml.includes('rel="next-archive"'), false);
+
+    // Both archives share the logical feed id and parse cleanly with ZERO errors/warnings.
+    const parsedA1 = parseAtomFeed(archive1.xml, { feedUrl: archive1.archiveUrl });
+    const parsedA2 = parseAtomFeed(archive2.xml, { feedUrl: archive2.archiveUrl });
+    assert.equal(parsedA1.issues.length, 0);
+    assert.equal(parsedA2.issues.length, 0);
+    assert.equal(parsedA1.id, current.source.feedId);
+    assert.equal(parsedA2.id, current.source.feedId);
+    assert.deepEqual(
+      archive1.entries.map((entry) => entry.title),
+      ['Archive Event 2', 'Archive Event 1'],
+    );
+    assert.deepEqual(
+      archive2.entries.map((entry) => entry.title),
+      ['Archive Event 4', 'Archive Event 3'],
+    );
+
+    // Every archived entry's hosted JSON resolves via eventJsonFor.
+    for (const entry of [...archive1.entries, ...archive2.entries]) {
+      const json = eventJsonFor(store, 'ics', entry.key);
+      assert.equal(json.kind, 'found');
+    }
+
+    // Repeated read is byte-identical.
+    const archive1Repeat = buildArchiveFeed(
+      store,
+      'ics',
+      current.source.sourceId,
+      1,
+      BASE,
+      retention,
+    );
+    assert.equal(archive1Repeat.kind, 'archive');
+    if (archive1Repeat.kind === 'archive') {
+      assert.equal(archive1Repeat.xml, archive1.xml);
+      assert.equal(archive1Repeat.etag, archive1.etag);
+      assert.equal(archive1Repeat.lastModified, archive1.lastModified);
+    }
+
+    // Late cancellation of Archive Event 1 brings it back to the top of the current feed
+    // while sealed Archive #1 stays byte-identical!
+    events[0] = { ...events[0]!, status: 'CANCELLED' };
+    ics = makeIcsCalendar('Archive Test Calendar', events);
+    clock.advance(60_000);
+    const afterCancel = await buildFeed(sourceUrl, { ...deps, force: true });
+    assert.equal(afterCancel.kind, 'feed');
+    if (afterCancel.kind !== 'feed') return;
+    assert.equal(afterCancel.entries[0]?.title, 'Cancelled: Archive Event 1');
+    assert.equal(afterCancel.entries[0]?.status, 'cancelled');
+    assert.match(afterCancel.entries[0]?.summary ?? '', /^CANCELLED\./);
+    const cancelledJson = eventJsonFor(store, 'ics', afterCancel.entries[0]!.key);
+    assert.equal(cancelledJson.kind, 'found');
+    if (cancelledJson.kind === 'found') {
+      assert.equal(cancelledJson.document.status, 'cancelled');
+    }
+
+    const archive1AfterCancel = buildArchiveFeed(
+      store,
+      'ics',
+      current.source.sourceId,
+      1,
+      BASE,
+      retention,
+    );
+    assert.equal(archive1AfterCancel.kind, 'archive');
+    if (archive1AfterCancel.kind === 'archive') {
+      assert.equal(archive1AfterCancel.xml, archive1.xml);
+      assert.equal(archive1AfterCancel.etag, archive1.etag);
+    }
+
+    // After cancelling Event 1, Event 5 overflowed from current into Archive #3 (open, 1 entry)
+    // while sealed Archive #1 (Events 1 & 2) stayed byte-identical!
+    const archive3AfterCancel = buildArchiveFeed(
+      store,
+      'ics',
+      current.source.sourceId,
+      3,
+      BASE,
+      retention,
+    );
+    assert.equal(archive3AfterCancel.kind, 'archive');
+    if (archive3AfterCancel.kind === 'archive') {
+      assert.equal(archive3AfterCancel.sealed, false);
+      assert.deepEqual(
+        archive3AfterCancel.entries.map((entry) => entry.title),
+        ['Archive Event 5'],
+      );
+    }
+
+    // Prune Archive Event 1 and 2 via opt-in age retention + dropping them from upstream:
+    // Archive #1 is deleted, Archive #2 has no dangling prev-archive link, and Archive #3 stays intact.
+    const keptEvents = events.slice(2);
+    ics = makeIcsCalendar('Archive Test Calendar', keptEvents);
+    clock.advance(400 * 86_400_000);
+    const afterPrune = await buildFeed(sourceUrl, {
+      ...deps,
+      retention: { ...retention, pastEventRetentionDays: 30 },
+      force: true,
+    });
+    assert.equal(afterPrune.kind, 'feed');
+    if (afterPrune.kind !== 'feed') return;
+    assert.equal(
+      buildArchiveFeed(store, 'ics', current.source.sourceId, 1, BASE, retention).kind,
+      'not_found',
+    );
+    const archive2AfterPrune = buildArchiveFeed(
+      store,
+      'ics',
+      current.source.sourceId,
+      2,
+      BASE,
+      retention,
+    );
+    assert.equal(archive2AfterPrune.kind, 'archive');
+    if (archive2AfterPrune.kind === 'archive') {
+      assert.equal(archive2AfterPrune.prevArchiveUrl, null);
+      assert.equal(archive2AfterPrune.xml.includes('rel="prev-archive"'), false);
+    }
+
+    // Push two new events: Event 6 fills & seals Archive #3, Event 7 overflows into Archive #4 (monotonic seq, never reusing 1).
+    addEvent(7, 7);
+    clock.advance(60_000);
+    await buildFeed(sourceUrl, { ...deps, force: true });
+    addEvent(8, 8);
+    clock.advance(60_000);
+    const finalFeed = await buildFeed(sourceUrl, { ...deps, force: true });
+    assert.equal(finalFeed.kind, 'feed');
+    if (finalFeed.kind !== 'feed') return;
+    assert.equal(
+      finalFeed.prevArchiveUrl,
+      `${BASE}/feeds/ics/${current.source.sourceId}/archive/4.atom`,
+    );
+    const archive4 = buildArchiveFeed(store, 'ics', current.source.sourceId, 4, BASE, retention);
+    assert.equal(archive4.kind, 'archive');
+    if (archive4.kind === 'archive') {
+      assert.equal(
+        archive4.prevArchiveUrl,
+        `${BASE}/feeds/ics/${current.source.sourceId}/archive/3.atom`,
+      );
+      assert.equal(archive4.nextArchiveUrl, null);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('maxFeedBytes trims oldest entries from current feed with warning and archives them when enabled', async () => {
+  const store = new BridgeStore(':memory:');
+  try {
+    const clock = makeClock('2026-11-01T12:00:00.000Z');
+    const sourceUrl = 'https://example.org/byte-limit.ics';
+    const events: SyntheticIcsEvent[] = [1, 2, 3, 4].map((index) => ({
+      uid: `byte-${index}@example.org`,
+      start: `20270${index}01T100000Z`,
+      end: `20270${index}01T120000Z`,
+      summary: `Byte Limited Event ${index}`,
+      description: 'X'.repeat(400),
+    }));
+    const ics = makeIcsCalendar('Byte Limited Calendar', events);
+    const deps = {
+      store,
+      publicBaseUrl: BASE,
+      now: clock.now,
+      fetchPage: async (url: string) => ({
+        html: ics,
+        finalUrl: url,
+        contentType: 'text/calendar',
+      }),
+    };
+
+    // First build unbounded to measure actual document size.
+    const full = await buildFeed(sourceUrl, deps);
+    assert.equal(full.kind, 'feed');
+    if (full.kind !== 'feed') return;
+    assert.equal(full.entries.length, 4);
+    const fullBytes = Buffer.byteLength(full.xml, 'utf8');
+    // Smaller than the full 4-entry feed, yet large enough to hold at least 1 entry plus RFC 5005 links.
+    const tightLimit = Math.floor(fullBytes * 0.72);
+
+    clock.advance(60_000);
+    const bounded = await buildFeed(sourceUrl, {
+      ...deps,
+      force: true,
+      retention: {
+        maxEventsPerSource: 10,
+        archiveEnabled: true,
+        archivePageSize: 10,
+        maxFeedBytes: tightLimit,
+      },
+    });
+    assert.equal(bounded.kind, 'feed');
+    if (bounded.kind !== 'feed') return;
+    assert.ok(Buffer.byteLength(bounded.xml, 'utf8') <= tightLimit);
+    assert.ok(bounded.entries.length > 0 && bounded.entries.length < 4);
+    assert.ok(bounded.warnings.some((warning) => warning.includes('maxFeedBytes')));
+    assert.ok(bounded.prevArchiveUrl);
+
+    // Every trimmed entry is archived across bounded RFC 5005 archive pages <= tightLimit.
+    const archives = store.listArchivesForSource('ics', bounded.source.sourceId);
+    assert.ok(archives.length >= 1);
+    const archivedKeys = new Set<string>();
+    for (const row of archives) {
+      const page = buildArchiveFeed(store, 'ics', bounded.source.sourceId, row.seq, BASE, {
+        archiveEnabled: true,
+        maxFeedBytes: tightLimit,
+      });
+      assert.equal(page.kind, 'archive');
+      if (page.kind !== 'archive') return;
+      assert.ok(Buffer.byteLength(page.xml, 'utf8') <= tightLimit);
+      const parsedArchive = parseAtomFeed(page.xml, { feedUrl: page.archiveUrl });
+      assert.equal(parsedArchive.issues.length, 0);
+      for (const entry of page.entries) {
+        assert.equal(archivedKeys.has(entry.key), false);
+        archivedKeys.add(entry.key);
+      }
+    }
+    assert.equal(archivedKeys.size, 4 - bounded.entries.length);
+  } finally {
+    store.close();
+  }
+});
+
+test('external native feed source never creates archives and buildArchiveFeed returns not_found', async () => {
+  const store = new BridgeStore(':memory:');
+  try {
+    const clock = makeClock();
+    const result = await buildFeed('https://events.example.org/events', {
+      store,
+      publicBaseUrl: BASE,
+      now: clock.now,
+      retention: { archiveEnabled: true },
+      fetchPage: async (url) => ({
+        html: fixture('website-external-feed.html'),
+        finalUrl: url,
+        contentType: 'text/html',
+      }),
+    });
+    assert.equal(result.kind, 'external-feed');
+    assert.deepEqual(
+      store.listArchivesForSource(result.source.platform, result.source.sourceId),
+      [],
+    );
+    assert.equal(
+      buildArchiveFeed(store, result.source.platform, result.source.sourceId, 1, BASE, {
+        archiveEnabled: true,
+      }).kind,
+      'not_found',
+    );
   } finally {
     store.close();
   }
