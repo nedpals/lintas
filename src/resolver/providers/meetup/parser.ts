@@ -11,6 +11,7 @@ import {
   decodeHtmlEntities,
   markdownToPlainText,
   normalizeAddressStreet,
+  normalizePhysicalAddress,
 } from '../../normalize.js';
 import {
   isRecord,
@@ -435,28 +436,7 @@ function sanitizeFallbackLocation(
           physical.status = 'to_be_announced';
         }
       }
-      if (physical.address?.street) {
-        const cleanedStreet = normalizeAddressStreet(physical.address.street, {
-          name: physical.name,
-          locality: physical.address.locality,
-          region: physical.address.region,
-          postalCode: physical.address.postal_code,
-          country: physical.address.country,
-        });
-        if (cleanedStreet) {
-          physical.address = { ...physical.address, street: cleanedStreet };
-        } else {
-          const { street: _dropped, ...restAddress } = physical.address;
-          if (Object.keys(restAddress).length > 0) {
-            physical.address = restAddress;
-          } else {
-            delete physical.address;
-          }
-          if (!physical.name) {
-            physical.status = 'to_be_announced';
-          }
-        }
-      }
+      normalizePhysicalAddress(physical);
     }
 
     result.physical = physical;
@@ -514,25 +494,15 @@ function mergeJsonLdGaps(
 
   copyField('title', '/title');
   // Never overwrite __NEXT_DATA__ description with JSON-LD's truncated excerpt.
-  if (candidate.description === undefined && fallback.description !== undefined) {
-    const normalizedDesc = normalizeDescription(fallback.description);
-    if (normalizedDesc) {
-      candidate.description = normalizedDesc;
-      for (const item of jsonLd.evidence) {
-        if (item.path === '/description' || item.path.startsWith('/description/')) {
-          evidence.push(item);
-        }
-      }
-    }
-  }
-  if (candidate.summary === undefined && fallback.summary !== undefined) {
-    const normalizedSummary = normalizeDescription(fallback.summary);
-    if (normalizedSummary) {
-      candidate.summary = normalizedSummary;
-      for (const item of jsonLd.evidence) {
-        if (item.path === '/summary' || item.path.startsWith('/summary/')) {
-          evidence.push(item);
-        }
+  for (const key of ['description', 'summary'] as const) {
+    if (candidate[key] !== undefined || fallback[key] === undefined) continue;
+    const normalized = normalizeDescription(fallback[key]);
+    if (!normalized) continue;
+    candidate[key] = normalized;
+    const path = `/${key}`;
+    for (const item of jsonLd.evidence) {
+      if (item.path === path || item.path.startsWith(`${path}/`)) {
+        evidence.push(item);
       }
     }
   }
@@ -600,15 +570,11 @@ export function parseMeetup(html: string, url: string): Extraction {
     ) {
       delete candidate.ends_at;
     }
-    if (candidate.description !== undefined) {
-      const normalizedDesc = normalizeDescription(candidate.description);
-      if (normalizedDesc) candidate.description = normalizedDesc;
-      else delete candidate.description;
-    }
-    if (candidate.summary !== undefined) {
-      const normalizedSummary = normalizeDescription(candidate.summary);
-      if (normalizedSummary) candidate.summary = normalizedSummary;
-      else delete candidate.summary;
+    for (const key of ['description', 'summary'] as const) {
+      if (candidate[key] === undefined) continue;
+      const normalized = normalizeDescription(candidate[key]);
+      if (normalized) candidate[key] = normalized;
+      else delete candidate[key];
     }
     if (candidate.location) {
       candidate.location = sanitizeFallbackLocation(candidate.location, fallbackIssues, targetUrl);

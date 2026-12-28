@@ -11,13 +11,12 @@ import countries from 'i18n-iso-countries';
 import { DateTime } from 'luxon';
 import { marked, type Token } from 'marked';
 import { postcodeValidator, postcodeValidatorExistsForCountry } from 'postcode-validator';
+import type { Candidate } from './types.js';
 
 const OFFSET_DATETIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,6}))?(?:Z|[+-]\d{2}:\d{2})$/;
-
 const EXPLICIT_UTC_ZONE_PATTERN =
   /^(?:utc|uct|gmt|zulu|universal|etc\/(?:utc|uct|gmt(?:[+-]?0)?))$/i;
-
 const UNSAFE_LINK_SCHEME_PATTERN = /^(?:javascript|data|vbscript):/i;
 const AUTOLINK_IN_HTML_PATTERN =
   /<(https?:\/\/[^\s<>]+|mailto:[^\s<>]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>/gi;
@@ -26,42 +25,36 @@ export { decodeHTML as decodeHtmlEntities };
 
 /**
  * Convert an RFC 3339 timestamp with an explicit offset (`Z` or `±HH:MM`)
- * into the local date-time and numeric offset of the given IANA `timeZone`
- * at that exact instant.
+ * into the local date-time and numeric offset of `timeZone` at that instant.
  */
 export function formatTimestampInTimeZone(raw: string, timeZone: string | undefined): string {
   const tz = timeZone?.trim();
   if (!tz) return raw;
-
   const match = OFFSET_DATETIME_PATTERN.exec(raw);
   if (!match) return raw;
 
   const dt = DateTime.fromISO(raw, { setZone: true });
   if (!dt.isValid) return raw;
-
   const zoned = dt.setZone(tz);
   if (!zoned.isValid) return raw;
 
   if (raw.endsWith('Z') && zoned.offset === 0 && EXPLICIT_UTC_ZONE_PATTERN.test(tz)) {
     return raw;
   }
-
   const iso = zoned.toISO({ includeOffset: true, suppressMilliseconds: true });
   if (!iso) return raw;
 
   const frac = match[1];
-  if (!frac || !/[^0]/.test(frac)) {
-    return iso;
-  }
-  return iso.replace(/(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/, `.${frac}$1`);
+  return frac && /[^0]/.test(frac)
+    ? iso.replace(/(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/, `.${frac}$1`)
+    : iso;
 }
 
 function normalizeUrlForComparison(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
-    .replace(/^mailto:/, '')
-    .replace(/^https?:\/\//, '')
+    .replace(/^(?:mailto:|https?:\/\/)/, '')
     .replace(/^www\./, '')
     .replace(/\/+$/, '');
 }
@@ -76,42 +69,35 @@ interface DomNodeLike {
 
 function extractInlineText(node: DomNodeLike): string {
   if (node.type === 'text') return node.data ?? '';
-  if (node.type === 'tag') {
-    if (node.name === 'img') return node.attribs?.alt?.trim() ?? '';
-    return (node.children ?? []).map((child) => extractInlineText(child as DomNodeLike)).join('');
-  }
-  return '';
+  if (node.type !== 'tag') return '';
+  if (node.name === 'img') return node.attribs?.alt?.trim() ?? '';
+  return (node.children ?? []).map((child) => extractInlineText(child as DomNodeLike)).join('');
 }
+
+const HEADING_SELECTORS = (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const).map((selector) => ({
+  selector,
+  options: { uppercase: false },
+}));
 
 const PLAIN_TEXT_OPTIONS: HtmlToTextOptions = {
   wordwrap: false,
   formatters: {
     plainLink(elem, _walk, builder) {
       const hrefRaw = (elem.attribs?.href ?? '').trim();
-      const href = hrefRaw.toLowerCase().startsWith('mailto:') ? hrefRaw.slice(7) : hrefRaw;
-      const innerText = extractInlineText(elem as DomNodeLike)
+      const href = hrefRaw.replace(/^mailto:/i, '');
+      const label = extractInlineText(elem as DomNodeLike)
         .replace(/\s+/g, ' ')
         .trim();
 
       if (!href || UNSAFE_LINK_SCHEME_PATTERN.test(hrefRaw)) {
-        if (innerText) builder.addInline(innerText);
+        if (label) builder.addInline(label);
         return;
       }
-      if (!innerText) {
+      if (!label || normalizeUrlForComparison(label) === normalizeUrlForComparison(href)) {
         builder.addInline(href);
         return;
       }
-      const normLabel = normalizeUrlForComparison(innerText);
-      const normHref = normalizeUrlForComparison(href);
-      if (normLabel && normLabel === normHref) {
-        builder.addInline(href);
-        return;
-      }
-      if (innerText.includes(href)) {
-        builder.addInline(innerText);
-        return;
-      }
-      builder.addInline(`${innerText} (${href})`);
+      builder.addInline(label.includes(href) ? label : `${label} (${href})`);
     },
     imgAltOnly(elem, _walk, builder) {
       const alt = elem.attribs?.alt?.trim();
@@ -122,33 +108,20 @@ const PLAIN_TEXT_OPTIONS: HtmlToTextOptions = {
     { selector: 'a', format: 'plainLink' },
     { selector: 'img', format: 'imgAltOnly' },
     { selector: 'blockquote', format: 'block' },
-    { selector: 'h1', options: { uppercase: false } },
-    { selector: 'h2', options: { uppercase: false } },
-    { selector: 'h3', options: { uppercase: false } },
-    { selector: 'h4', options: { uppercase: false } },
-    { selector: 'h5', options: { uppercase: false } },
-    { selector: 'h6', options: { uppercase: false } },
+    ...HEADING_SELECTORS,
     { selector: 'ul', options: { itemPrefix: '- ' } },
     { selector: 'hr', format: 'skip' },
   ],
 };
 
-function preprocessHtmlBlockTokens(markdown: string): string {
+function unwrapHtmlBlocks(markdown: string): string {
   const tokens: Token[] = marked.lexer(markdown, { gfm: true });
-  let hasHtmlBlock = false;
-  for (const token of tokens) {
-    if (token.type === 'html' && token.block) {
-      hasHtmlBlock = true;
-      break;
-    }
-  }
-  if (!hasHtmlBlock) return markdown;
-
+  if (!tokens.some((token) => token.type === 'html' && token.block)) return markdown;
   return tokens
     .map((token) => {
       if (token.type !== 'html' || !token.block) return token.raw;
       const unwrapped = token.raw.replace(AUTOLINK_IN_HTML_PATTERN, (_m, inner: string) =>
-        inner.toLowerCase().startsWith('mailto:') ? inner.slice(7) : inner,
+        inner.replace(/^mailto:/i, ''),
       );
       return `${convert(unwrapped, PLAIN_TEXT_OPTIONS)}\n\n`;
     })
@@ -156,15 +129,13 @@ function preprocessHtmlBlockTokens(markdown: string): string {
 }
 
 /**
- * Convert Markdown (and optional mixed HTML/entities) to clean plain text while
+ * Convert Markdown (and optional mixed HTML/entities) to plain text while
  * preserving paragraph breaks (`\n\n`), code blocks, identifiers, and links.
  */
 export function markdownToPlainText(input: string): string {
   const normalized = input.replace(/\r\n?/g, '\n');
   if (!normalized.trim()) return '';
-
-  const prepared = preprocessHtmlBlockTokens(normalized);
-  const html = marked.parse(prepared, { async: false, gfm: true });
+  const html = marked.parse(unwrapHtmlBlocks(normalized), { async: false, gfm: true });
   return convert(html, PLAIN_TEXT_OPTIONS)
     .replace(/[ \t]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -179,7 +150,7 @@ export interface AddressContext {
   country?: string;
 }
 
-function normalizeAddressToken(value: string): string {
+function normalizeToken(value: string): string {
   return value
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -188,103 +159,65 @@ function normalizeAddressToken(value: string): string {
     .trim();
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function buildCountryTokens(rawCountry: string | undefined): Set<string> {
   const tokens = new Set<string>();
   const trimmed = rawCountry?.trim();
   if (!trimmed) return tokens;
 
-  tokens.add(normalizeAddressToken(trimmed));
+  tokens.add(normalizeToken(trimmed));
   const upper = trimmed.toUpperCase();
   if (/^[A-Z]{2}$/.test(upper)) {
     const names = countries.getName(upper, 'en', { select: 'all' });
-    if (Array.isArray(names)) {
-      for (const name of names) tokens.add(normalizeAddressToken(name));
-    } else if (typeof names === 'string') {
-      tokens.add(normalizeAddressToken(names));
+    for (const name of Array.isArray(names) ? names : names ? [names] : []) {
+      tokens.add(normalizeToken(name));
     }
   }
   return tokens;
 }
 
-function isCountryPostalCode(candidate: string, countryCode: string | undefined): boolean {
+function isPostalCode(candidate: string, countryCode: string | undefined): boolean {
   const value = candidate.trim().toUpperCase();
   if (!value) return false;
   const upper = countryCode?.trim().toUpperCase();
-  if (upper && /^[A-Z]{2}$/.test(upper) && postcodeValidatorExistsForCountry(upper)) {
-    return postcodeValidator(value, upper);
-  }
-  return postcodeValidator(value, 'INTL');
+  return upper && /^[A-Z]{2}$/.test(upper) && postcodeValidatorExistsForCountry(upper)
+    ? postcodeValidator(value, upper)
+    : postcodeValidator(value, 'INTL');
 }
 
-function classifyStructuredSegment(
+function matchStructuredSegment(
   segmentNorm: string,
-  allTokensSorted: string[],
+  tokensSorted: string[],
   countryTokens: Set<string>,
+  localityToken: string | undefined,
   regionToken: string | undefined,
-): { matched: boolean; isAnchor: boolean } {
-  if (!segmentNorm) return { matched: false, isAnchor: false };
-
+  countryCode: string | undefined,
+): { matched: boolean; isAnchor: boolean; hasLocality: boolean } {
   let remainder = segmentNorm;
   let matchedAny = false;
   let isAnchor = false;
+  let hasLocality = false;
 
-  for (const token of allTokensSorted) {
-    if (!token) continue;
-    const tokenPattern = new RegExp(
-      `(?:^|[\\s.,;:/-])${escapeRegExp(token)}(?=$|[\\s.,;:/-])`,
-      'g',
-    );
-    if (tokenPattern.test(remainder)) {
+  for (const token of tokensSorted) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`(?:^|[\\s.,;:/-])${escaped}(?=$|[\\s.,;:/-])`, 'g');
+    if (pattern.test(remainder)) {
       matchedAny = true;
-      if (countryTokens.has(token) || (regionToken !== undefined && token === regionToken)) {
-        isAnchor = true;
-      }
-      remainder = remainder.replace(tokenPattern, ' ').replace(/\s+/g, ' ').trim();
+      if (countryTokens.has(token) || token === regionToken) isAnchor = true;
+      if (token === localityToken) hasLocality = true;
+      remainder = remainder.replace(pattern, ' ').replace(/\s+/g, ' ').trim();
     }
   }
 
-  const leftover = remainder.replace(/[\s.,;:/-]+/g, '');
-  if (matchedAny && leftover.length === 0) {
-    return { matched: true, isAnchor };
-  }
-  return { matched: false, isAnchor: false };
-}
-
-function segmentMatchesLocality(
-  segmentNorm: string,
-  localityToken: string,
-  postalToken: string | undefined,
-  countryCode: string | undefined,
-): boolean {
-  if (segmentNorm === localityToken) return true;
-  if (postalToken) {
-    if (
-      segmentNorm === `${localityToken} ${postalToken}` ||
-      segmentNorm === `${postalToken} ${localityToken}`
-    ) {
-      return true;
-    }
-  }
-  if (segmentNorm.startsWith(`${localityToken} `)) {
-    const tail = segmentNorm.slice(localityToken.length + 1);
-    if (isCountryPostalCode(tail, countryCode)) return true;
-  }
-  if (segmentNorm.endsWith(` ${localityToken}`)) {
-    const head = segmentNorm.slice(0, segmentNorm.length - localityToken.length - 1);
-    if (isCountryPostalCode(head, countryCode)) return true;
-  }
-  return false;
+  const leftover = remainder.replace(/^[\s.,;:/-]+|[\s.,;:/-]+$/g, '');
+  const matched =
+    matchedAny && (leftover.length === 0 || (hasLocality && isPostalCode(leftover, countryCode)));
+  return { matched, isAnchor, hasLocality };
 }
 
 /**
- * Remove leading duplicated venue name segments and trailing structured address
- * segments (`locality`, `region`, `postalCode`, `country`, and intermediate
- * administrative segments between `locality` and a trailing `country`/`region`)
- * from a raw street/full_address string.
+ * Strip leading duplicated venue names and trailing structured address segments
+ * (`locality`, `region`, `postalCode`, `country`, plus up to 2 intermediate admin
+ * segments between `locality` and a trailing `country`/`region`) from a street string.
  */
 export function normalizeAddressStreet(
   rawStreet: string | undefined,
@@ -293,81 +226,89 @@ export function normalizeAddressStreet(
   const trimmed = rawStreet?.trim();
   if (!trimmed) return undefined;
 
-  const nameToken = context.name?.trim() ? normalizeAddressToken(context.name) : undefined;
-  const localityToken = context.locality?.trim()
-    ? normalizeAddressToken(context.locality)
-    : undefined;
-  const regionToken = context.region?.trim() ? normalizeAddressToken(context.region) : undefined;
-  const postalToken = context.postalCode?.trim()
-    ? normalizeAddressToken(context.postalCode)
-    : undefined;
+  const nameToken = context.name?.trim() ? normalizeToken(context.name) : undefined;
+  const localityToken = context.locality?.trim() ? normalizeToken(context.locality) : undefined;
+  const regionToken = context.region?.trim() ? normalizeToken(context.region) : undefined;
+  const postalToken = context.postalCode?.trim() ? normalizeToken(context.postalCode) : undefined;
   const countryTokens = buildCountryTokens(context.country);
 
-  if (!nameToken && !localityToken && !regionToken && !postalToken && countryTokens.size === 0) {
-    return trimmed;
-  }
+  const tokensSorted = [
+    ...new Set([
+      ...countryTokens,
+      ...[localityToken, regionToken, postalToken].filter((t): t is string => Boolean(t)),
+    ]),
+  ].sort((a, b) => b.length - a.length);
+
+  if (!nameToken && tokensSorted.length === 0) return trimmed;
 
   const segments = trimmed
     .split(',')
     .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  if (segments.length === 0) return undefined;
-
-  if (nameToken) {
-    while (segments.length > 0 && normalizeAddressToken(segments[0]) === nameToken) {
-      segments.shift();
-    }
+    .filter(Boolean);
+  while (nameToken && segments.length > 0 && normalizeToken(segments[0]) === nameToken) {
+    segments.shift();
   }
 
-  const trailingTokens = new Set<string>(countryTokens);
-  if (localityToken) trailingTokens.add(localityToken);
-  if (regionToken) trailingTokens.add(regionToken);
-  if (postalToken) trailingTokens.add(postalToken);
-  const trailingTokensSorted = [...trailingTokens].sort((a, b) => b.length - a.length);
+  const classify = (segment: string) =>
+    matchStructuredSegment(
+      normalizeToken(segment),
+      tokensSorted,
+      countryTokens,
+      localityToken,
+      regionToken,
+      context.country,
+    );
 
   let hadTrailingAnchor = false;
-  if (trailingTokensSorted.length > 0) {
-    while (segments.length > 0) {
-      const lastNorm = normalizeAddressToken(segments[segments.length - 1]);
-      if (
-        localityToken &&
-        segmentMatchesLocality(lastNorm, localityToken, postalToken, context.country)
-      ) {
-        segments.pop();
-        continue;
-      }
-      const result = classifyStructuredSegment(
-        lastNorm,
-        trailingTokensSorted,
-        countryTokens,
-        regionToken,
-      );
-      if (!result.matched) break;
-      if (result.isAnchor) hadTrailingAnchor = true;
-      segments.pop();
-    }
+  while (tokensSorted.length > 0 && segments.length > 0) {
+    const result = classify(segments[segments.length - 1]);
+    if (!result.matched) break;
+    if (result.isAnchor) hadTrailingAnchor = true;
+    segments.pop();
   }
 
   if (hadTrailingAnchor && localityToken && segments.length > 0) {
-    let locIndex = -1;
-    const minSearchIndex = Math.max(0, segments.length - 3);
-    for (let i = segments.length - 1; i >= minSearchIndex; i--) {
-      if (
-        segmentMatchesLocality(
-          normalizeAddressToken(segments[i]),
-          localityToken,
-          postalToken,
-          context.country,
-        )
-      ) {
-        locIndex = i;
+    for (let i = segments.length - 1; i >= Math.max(0, segments.length - 3); i--) {
+      const result = classify(segments[i]);
+      if (result.matched && result.hasLocality) {
+        segments.splice(i);
         break;
       }
-    }
-    if (locIndex !== -1 && segments.length - 1 - locIndex <= 2) {
-      segments.splice(locIndex);
     }
   }
 
   return segments.length > 0 ? segments.join(', ') : undefined;
+}
+
+/**
+ * Deduplicate `physical.address.street` in place against `physical`'s venue name
+ * and structured address fields, dropping `street` (or empty `address`) if nothing remains.
+ */
+export function normalizePhysicalAddress(
+  physical: NonNullable<NonNullable<Candidate['location']>['physical']>,
+): void {
+  const addr = physical.address;
+  if (!addr?.street) return;
+
+  const cleaned = normalizeAddressStreet(addr.street, {
+    name: physical.name,
+    locality: addr.locality,
+    region: addr.region,
+    postalCode: addr.postal_code,
+    country: addr.country,
+  });
+  if (cleaned) {
+    physical.address = { ...addr, street: cleaned };
+    return;
+  }
+
+  const { street: _dropped, ...rest } = addr;
+  if (Object.keys(rest).length > 0) {
+    physical.address = rest;
+  } else {
+    delete physical.address;
+  }
+  if (!physical.name) {
+    physical.status = 'to_be_announced';
+  }
 }

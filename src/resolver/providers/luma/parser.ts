@@ -9,7 +9,11 @@
 import * as cheerio from 'cheerio';
 import type { OpenAjangEvent } from '@openajang/core';
 import type { Extraction, Candidate, Issue, FieldEvidence } from '../../types.js';
-import { formatTimestampInTimeZone, normalizeAddressStreet } from '../../normalize.js';
+import {
+  formatTimestampInTimeZone,
+  normalizeAddressStreet,
+  normalizePhysicalAddress,
+} from '../../normalize.js';
 import { parseSchemaOrg } from '../../schema-org.js';
 
 const LUMA_HOSTNAMES = new Set(['lu.ma', 'www.lu.ma', 'luma.com', 'www.luma.com']);
@@ -666,6 +670,20 @@ function parseStatus(
   return undefined;
 }
 
+function applyTimeZone(candidate: Candidate, timeZone: string): void {
+  if (candidate.starts_at) {
+    candidate.starts_at = formatTimestampInTimeZone(candidate.starts_at, timeZone);
+  }
+  if (candidate.ends_at) {
+    candidate.ends_at = formatTimestampInTimeZone(candidate.ends_at, timeZone);
+  }
+  if (candidate.previous_starts_at) {
+    candidate.previous_starts_at = candidate.previous_starts_at.map((stamp) =>
+      formatTimestampInTimeZone(stamp, timeZone),
+    );
+  }
+}
+
 function parseLumaJsonLd(html: string, url: string): Extraction {
   const fallbackVal = validateCanonicalLumaUrl(url);
   const fallbackCanonicalUrl = fallbackVal.valid ? fallbackVal.url : undefined;
@@ -714,47 +732,10 @@ function parseLumaJsonLd(html: string, url: string): Extraction {
 
   if (extraction) {
     if (extraction.candidate.time_zone) {
-      if (extraction.candidate.starts_at) {
-        extraction.candidate.starts_at = formatTimestampInTimeZone(
-          extraction.candidate.starts_at,
-          extraction.candidate.time_zone,
-        );
-      }
-      if (extraction.candidate.ends_at) {
-        extraction.candidate.ends_at = formatTimestampInTimeZone(
-          extraction.candidate.ends_at,
-          extraction.candidate.time_zone,
-        );
-      }
-      if (extraction.candidate.previous_starts_at) {
-        extraction.candidate.previous_starts_at = extraction.candidate.previous_starts_at.map(
-          (stamp) => formatTimestampInTimeZone(stamp, extraction.candidate.time_zone),
-        );
-      }
+      applyTimeZone(extraction.candidate, extraction.candidate.time_zone);
     }
-    if (extraction.candidate.location?.physical?.address?.street) {
-      const physical = extraction.candidate.location.physical;
-      const addr = physical.address!;
-      const cleanedStreet = normalizeAddressStreet(addr.street, {
-        name: physical.name,
-        locality: addr.locality,
-        region: addr.region,
-        postalCode: addr.postal_code,
-        country: addr.country,
-      });
-      if (cleanedStreet) {
-        addr.street = cleanedStreet;
-      } else {
-        const { street: _dropped, ...restAddress } = addr;
-        if (Object.keys(restAddress).length > 0) {
-          physical.address = restAddress;
-        } else {
-          delete physical.address;
-        }
-        if (!physical.name) {
-          physical.status = 'to_be_announced';
-        }
-      }
+    if (extraction.candidate.location?.physical) {
+      normalizePhysicalAddress(extraction.candidate.location.physical);
     }
     if (!extraction.candidate.url && !fallbackVal.valid) {
       extraction.issues.push({
@@ -986,12 +967,7 @@ export function parseLuma(html: string, url: string): Extraction {
             excerpt: tz,
             method: 'structured',
           });
-          if (candidate.starts_at) {
-            candidate.starts_at = formatTimestampInTimeZone(candidate.starts_at, tz);
-          }
-          if (candidate.ends_at) {
-            candidate.ends_at = formatTimestampInTimeZone(candidate.ends_at, tz);
-          }
+          applyTimeZone(candidate, tz);
         } else {
           issues.push({
             code: 'invalid_timezone',
