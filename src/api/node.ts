@@ -3,7 +3,11 @@ import type { BuildFeedResult } from '../build.js';
 import { MemoryCache } from '../cache.js';
 import { createApp } from './app.js';
 import { DEFAULT_SQLITE_PATH, SERVICE_NAME } from '../identity.js';
-import { DEFAULT_MAX_EVENTS_PER_SOURCE, DEFAULT_PAST_EVENT_RETENTION_DAYS } from '../retention.js';
+import {
+  DEFAULT_MAX_EVENTS_PER_SOURCE,
+  DEFAULT_MAX_FEED_BYTES,
+  resolveRetentionPolicy,
+} from '../retention.js';
 import {
   clampRefreshConcurrency,
   createRefreshScheduler,
@@ -18,16 +22,24 @@ function positiveInteger(value: string | undefined, fallback: number): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function optionalRefreshIntervalMs(value: string | undefined): number | null {
-  if (!value || value.trim() === '') return null;
+function optionalPositiveInteger(
+  value: string | undefined,
+  envName: string,
+  options: { allowZero?: boolean } = {},
+): number | undefined {
+  if (!value || value.trim() === '') return undefined;
   const trimmed = value.trim();
-  if (trimmed === '0') return null;
+  const allowZero = options.allowZero !== false;
+  if (allowZero && trimmed === '0') return undefined;
   const parsed = Number(trimmed);
   if (Number.isInteger(parsed) && parsed > 0) return parsed;
-  console.warn(
-    `Ignoring invalid REFRESH_INTERVAL_MS="${trimmed}"; expected a positive integer or 0.`,
-  );
-  return null;
+  const expected = allowZero ? 'a positive integer or 0' : 'a positive integer';
+  console.warn(`Ignoring invalid ${envName}="${trimmed}"; expected ${expected}.`);
+  return undefined;
+}
+
+function optionalRefreshIntervalMs(value: string | undefined): number | null {
+  return optionalPositiveInteger(value, 'REFRESH_INTERVAL_MS') ?? null;
 }
 
 const port = positiveInteger(process.env.PORT, 3000);
@@ -37,16 +49,25 @@ const apiKeys = (process.env.API_KEYS ?? '')
   .split(',')
   .map((key) => key.trim())
   .filter(Boolean);
-const retention = {
+const retention = resolveRetentionPolicy({
   maxEventsPerSource: positiveInteger(
     process.env.MAX_EVENTS_PER_SOURCE,
     DEFAULT_MAX_EVENTS_PER_SOURCE,
   ),
-  pastEventRetentionDays: positiveInteger(
-    process.env.PAST_EVENT_RETENTION_DAYS,
-    DEFAULT_PAST_EVENT_RETENTION_DAYS,
+  pastEventRetentionDays:
+    optionalPositiveInteger(process.env.PAST_EVENT_RETENTION_DAYS, 'PAST_EVENT_RETENTION_DAYS') ??
+    null,
+  archiveEnabled: process.env.ARCHIVE_ENABLED === 'true',
+  maxStoredEventsPerSource: optionalPositiveInteger(
+    process.env.ARCHIVE_MAX_EVENTS_PER_SOURCE,
+    'ARCHIVE_MAX_EVENTS_PER_SOURCE',
+    { allowZero: false },
   ),
-};
+  archivePageSize: optionalPositiveInteger(process.env.ARCHIVE_PAGE_SIZE, 'ARCHIVE_PAGE_SIZE'),
+  maxFeedBytes:
+    optionalPositiveInteger(process.env.MAX_FEED_BYTES, 'MAX_FEED_BYTES', { allowZero: false }) ??
+    DEFAULT_MAX_FEED_BYTES,
+});
 const refreshConcurrency = clampRefreshConcurrency(
   positiveInteger(process.env.REFRESH_CONCURRENCY, DEFAULT_REFRESH_CONCURRENCY),
 );

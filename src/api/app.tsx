@@ -3,6 +3,7 @@ import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { buildArchiveFeed } from '../archive.js';
 import { buildFeed, eventJsonFor, type BuildFeedResult, type BuildFeedDeps } from '../build.js';
 import { MemoryCache } from '../cache.js';
 import { matchSource, platformFromString } from '../discover/index.js';
@@ -47,6 +48,7 @@ export interface BridgeAppOptions {
 }
 
 const SLUG_RE = /^[A-Za-z0-9_-]{1,120}$/;
+const ARCHIVE_FILE_RE = /^([1-9]\d*)\.atom$/;
 
 function parseFreshQueryParam(
   raw: string | undefined,
@@ -488,6 +490,32 @@ export function createApp(options: BridgeAppOptions) {
     }
   });
 
+  app.on(['GET', 'HEAD'], '/feeds/:platform/:sourceId/archive/:file', (c) => {
+    const platform = platformFromString(c.req.param('platform'));
+    const sourceId = c.req.param('sourceId');
+    const file = c.req.param('file');
+    const match = ARCHIVE_FILE_RE.exec(file);
+    const seq = match ? Number(match[1]) : Number.NaN;
+    if (!platform || !SLUG_RE.test(sourceId) || !Number.isSafeInteger(seq) || seq < 1) {
+      return errorJson(c, 'ERR_NOT_FOUND', 'Archive feed not found.', 404);
+    }
+    const rate = enforceRate(c);
+    if (!rate.allowed) return rateLimitResponse(c, rate.retryAfterSec);
+    const archive = buildArchiveFeed(store, platform, sourceId, seq, baseFor(c), options.retention);
+    if (archive.kind === 'not_found') {
+      return errorJson(c, 'ERR_NOT_FOUND', 'Archive feed not found.', 404);
+    }
+    if (isNotModified(c, archive.etag, archive.lastModified)) {
+      return c.body(null, 304, validatorsHeaders(archive.etag, archive.lastModified));
+    }
+    const headers = {
+      'Content-Type': 'application/atom+xml; charset=utf-8',
+      ...validatorsHeaders(archive.etag, archive.lastModified),
+    };
+    if (c.req.method === 'HEAD') return c.body(null, 200, headers);
+    return c.body(archive.xml, 200, headers);
+  });
+
   app.on(['GET', 'HEAD'], '/feeds/:platform/:file', async (c) => {
     const platform = platformFromString(c.req.param('platform'));
     const file = c.req.param('file');
@@ -574,6 +602,7 @@ export function createApp(options: BridgeAppOptions) {
         externalFeedUrl: source.externalFeedUrl,
         lastError: source.lastError,
         eventCount: store.getEventsForSource(source.platform, source.sourceId).length,
+        archiveCount: store.listArchivesForSource(source.platform, source.sourceId).length,
       })),
     });
   });

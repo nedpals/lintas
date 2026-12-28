@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
+  DEFAULT_ARCHIVE_ENABLED,
+  DEFAULT_ARCHIVE_MAX_EVENTS_PER_SOURCE,
   DEFAULT_MAX_EVENTS_PER_SOURCE,
+  DEFAULT_MAX_FEED_BYTES,
   DEFAULT_PAST_EVENT_RETENTION_DAYS,
   resolveRetentionPolicy,
   selectEventsToPrune,
@@ -60,26 +67,95 @@ function makeEventRow(
   };
 }
 
-test('resolveRetentionPolicy uses defaults and accepts only positive integers', () => {
+test('resolveRetentionPolicy uses opt-in defaults and accepts only positive integers', () => {
+  assert.equal(DEFAULT_PAST_EVENT_RETENTION_DAYS, null);
+  assert.equal(DEFAULT_ARCHIVE_ENABLED, false);
+  assert.equal(DEFAULT_ARCHIVE_MAX_EVENTS_PER_SOURCE, 1000);
+  assert.equal(DEFAULT_MAX_FEED_BYTES, 2 * 1024 * 1024);
+
   assert.deepEqual(resolveRetentionPolicy(), {
     maxEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
-    pastEventRetentionDays: DEFAULT_PAST_EVENT_RETENTION_DAYS,
+    pastEventRetentionDays: null,
+    archiveEnabled: false,
+    maxStoredEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
+    archivePageSize: DEFAULT_MAX_EVENTS_PER_SOURCE,
+    maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
   });
   assert.deepEqual(
     resolveRetentionPolicy({
       maxEventsPerSource: 25,
       pastEventRetentionDays: 30,
     }),
-    { maxEventsPerSource: 25, pastEventRetentionDays: 30 },
+    {
+      maxEventsPerSource: 25,
+      pastEventRetentionDays: 30,
+      archiveEnabled: false,
+      maxStoredEventsPerSource: 25,
+      archivePageSize: 25,
+      maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
+    },
+  );
+  assert.deepEqual(
+    resolveRetentionPolicy({
+      maxEventsPerSource: 25,
+      archiveEnabled: true,
+    }),
+    {
+      maxEventsPerSource: 25,
+      pastEventRetentionDays: null,
+      archiveEnabled: true,
+      maxStoredEventsPerSource: DEFAULT_ARCHIVE_MAX_EVENTS_PER_SOURCE,
+      archivePageSize: 25,
+      maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
+    },
+  );
+  // maxStoredEventsPerSource clamps to at least maxEventsPerSource.
+  assert.deepEqual(
+    resolveRetentionPolicy({
+      maxEventsPerSource: 50,
+      archiveEnabled: true,
+      maxStoredEventsPerSource: 10,
+      archivePageSize: 20,
+      maxFeedBytes: 64_000,
+    }),
+    {
+      maxEventsPerSource: 50,
+      pastEventRetentionDays: null,
+      archiveEnabled: true,
+      maxStoredEventsPerSource: 50,
+      archivePageSize: 20,
+      maxFeedBytes: 64_000,
+    },
+  );
+  assert.deepEqual(
+    resolveRetentionPolicy({
+      maxEventsPerSource: 1500,
+      archiveEnabled: true,
+    }),
+    {
+      maxEventsPerSource: 1500,
+      pastEventRetentionDays: null,
+      archiveEnabled: true,
+      maxStoredEventsPerSource: 1500,
+      archivePageSize: 1500,
+      maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
+    },
   );
   assert.deepEqual(
     resolveRetentionPolicy({
       maxEventsPerSource: 0,
       pastEventRetentionDays: -5,
+      maxStoredEventsPerSource: 0,
+      archivePageSize: -1,
+      maxFeedBytes: 1.5,
     }),
     {
       maxEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
-      pastEventRetentionDays: DEFAULT_PAST_EVENT_RETENTION_DAYS,
+      pastEventRetentionDays: null,
+      archiveEnabled: false,
+      maxStoredEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
+      archivePageSize: DEFAULT_MAX_EVENTS_PER_SOURCE,
+      maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
     },
   );
   assert.deepEqual(
@@ -89,8 +165,55 @@ test('resolveRetentionPolicy uses defaults and accepts only positive integers', 
     }),
     {
       maxEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
-      pastEventRetentionDays: DEFAULT_PAST_EVENT_RETENTION_DAYS,
+      pastEventRetentionDays: null,
+      archiveEnabled: false,
+      maxStoredEventsPerSource: DEFAULT_MAX_EVENTS_PER_SOURCE,
+      archivePageSize: DEFAULT_MAX_EVENTS_PER_SOURCE,
+      maxFeedBytes: DEFAULT_MAX_FEED_BYTES,
     },
+  );
+  assert.equal(resolveRetentionPolicy({ pastEventRetentionDays: 0 }).pastEventRetentionDays, null);
+  assert.equal(
+    resolveRetentionPolicy({ pastEventRetentionDays: null }).pastEventRetentionDays,
+    null,
+  );
+});
+
+test('age pruning is disabled by default so sparse multi-year sources keep past events', () => {
+  const veryOld = makeEventRow({
+    key: 'very-old',
+    entryUpdatedAt: isoDaysFromNow(-730),
+    document: {
+      starts_at: isoDaysFromNow(-730),
+      ends_at: isoDaysFromNow(-729),
+      status: 'scheduled',
+    },
+  });
+  const pruned = selectEventsToPrune([veryOld], NOW, resolveRetentionPolicy(), new Set());
+  assert.deepEqual(pruned, []);
+});
+
+test('hard cap enforces maxStoredEventsPerSource rather than maxEventsPerSource', () => {
+  const policy = resolveRetentionPolicy({
+    maxEventsPerSource: 2,
+    archiveEnabled: true,
+    maxStoredEventsPerSource: 4,
+  });
+  const rows = [1, 2, 3, 4, 5].map((index) =>
+    makeEventRow({
+      key: `evt-${index}`,
+      entryUpdatedAt: isoDaysFromNow(-100 + index),
+      document: {
+        starts_at: isoDaysFromNow(-100 + index),
+        ends_at: isoDaysFromNow(-99 + index),
+        status: 'scheduled',
+      },
+    }),
+  );
+  const pruned = selectEventsToPrune(rows, NOW, policy, new Set());
+  assert.deepEqual(
+    pruned.map((row) => row.key),
+    ['evt-1'],
   );
 });
 
@@ -399,4 +522,231 @@ test('malformed ends_at falls back to starts_at and malformed entryUpdatedAt pre
     pruned.map((row) => row.key),
     ['bad-end-old-start'],
   );
+});
+
+test('BridgeStore archive persistence allocates monotonic seq and pruneEvents cleans archives transactionally', () => {
+  const store = new BridgeStore(':memory:');
+  try {
+    const stamp = NOW.toISOString();
+    const refA = {
+      platform: 'luma' as const,
+      sourceId: 'archive-a',
+      sourceUrl: 'https://luma.com/archive-a',
+      redirectPolicy: 'same-origin' as const,
+    };
+    const refB = {
+      platform: 'luma' as const,
+      sourceId: 'archive-b',
+      sourceUrl: 'https://luma.com/archive-b',
+      redirectPolicy: 'same-origin' as const,
+    };
+    const sourceA = store.ensureSource(refA, stamp);
+    store.ensureSource(refB, stamp);
+    assert.equal(sourceA.lastArchiveSeq, 0);
+
+    const row1 = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-a',
+      key: 'a-1',
+      entryUpdatedAt: isoDaysFromNow(-30),
+    });
+    const row2 = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-a',
+      key: 'a-2',
+      entryUpdatedAt: isoDaysFromNow(-20),
+    });
+    const row3 = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-a',
+      key: 'a-3',
+      entryUpdatedAt: isoDaysFromNow(-10),
+    });
+    const rowB = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-b',
+      key: 'b-1',
+      entryUpdatedAt: isoDaysFromNow(-10),
+    });
+    store.insertEvent(row1);
+    store.insertEvent(row2);
+    store.insertEvent(row3);
+    store.insertEvent(rowB);
+
+    const makeWrite = (row: EventRow) => ({
+      eventKey: row.key,
+      eventId: row.identity,
+      entryUpdatedAt: row.entryUpdatedAt,
+      publishedAt: row.publishedAt,
+      documentJson: row.documentJson,
+      provenanceJson: row.provenanceJson,
+      archivedAt: stamp,
+    });
+
+    // Allocate archive #1 (sealed) and archive #2 (open) for source A.
+    const archives = store.syncSourceArchives('luma', 'archive-a', {
+      newArchives: [
+        {
+          sealed: true,
+          updatedAt: row1.entryUpdatedAt,
+          createdAt: stamp,
+          entries: [makeWrite(row1)],
+        },
+        {
+          sealed: false,
+          updatedAt: row2.entryUpdatedAt,
+          createdAt: stamp,
+          entries: [makeWrite(row2), makeWrite(row3)],
+        },
+      ],
+    });
+    assert.equal(archives.length, 2);
+    assert.equal(archives[0]?.seq, 1);
+    assert.equal(archives[0]?.sealed, true);
+    assert.equal(archives[1]?.seq, 2);
+    assert.equal(archives[1]?.sealed, false);
+    assert.equal(store.getSource('luma', 'archive-a')?.lastArchiveSeq, 2);
+    assert.equal(store.getArchive('luma', 'archive-a', 1)?.seq, 1);
+    assert.equal(store.getArchive('luma', 'archive-a', 99), null);
+    assert.equal(store.getArchiveEntries('luma', 'archive-a', 2).length, 2);
+    assert.equal(store.getArchiveEntriesForSource('luma', 'archive-a').length, 3);
+
+    // Also add an archive on source B to verify cross-source isolation.
+    store.syncSourceArchives('luma', 'archive-b', {
+      newArchives: [
+        {
+          sealed: false,
+          updatedAt: rowB.entryUpdatedAt,
+          createdAt: stamp,
+          entries: [makeWrite(rowB)],
+        },
+      ],
+    });
+
+    // Pruning a-1 removes archive #1 (now empty) while keeping archive #2 intact.
+    // Archive #2 also loses a-2 (partially pruned) and loses prev-archive #1, so its updated_at advances.
+    // Passing b-1 (owned by source B) must NOT delete source B's event or archive.
+    const archive2BeforePrune = store.getArchive('luma', 'archive-a', 2);
+    assert.ok(archive2BeforePrune);
+    const pruneStamp = isoDaysFromNow(-1);
+    const deleted = store.pruneEvents('luma', 'archive-a', ['a-1', 'a-2', 'b-1'], pruneStamp);
+    assert.equal(deleted, 2);
+    assert.equal(store.getArchive('luma', 'archive-a', 1), null);
+    const remainingArchives = store.listArchivesForSource('luma', 'archive-a');
+    assert.equal(remainingArchives.length, 1);
+    assert.equal(remainingArchives[0]?.seq, 2);
+    assert.ok(
+      Date.parse(remainingArchives[0]!.updatedAt) > Date.parse(archive2BeforePrune.updatedAt),
+      'partially pruned archive updatedAt must advance for Last-Modified correctness',
+    );
+    assert.deepEqual(
+      store.getArchiveEntries('luma', 'archive-a', 2).map((entry) => entry.eventKey),
+      ['a-3'],
+    );
+    assert.equal(store.getArchiveEntriesForSource('luma', 'archive-b').length, 1);
+
+    // Creating a new archive allocates seq 3 (never reuses deleted seq 1).
+    const afterAlloc = store.syncSourceArchives('luma', 'archive-a', {
+      sealSeqs: [2],
+      removeEventKeys: ['a-3'],
+      newArchives: [],
+      nowIso: stamp,
+    });
+    assert.equal(afterAlloc.length, 0);
+    assert.equal(store.getSource('luma', 'archive-a')?.lastArchiveSeq, 2);
+
+    const row4 = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-a',
+      key: 'a-4',
+      entryUpdatedAt: isoDaysFromNow(-5),
+    });
+    const row5 = makeEventRow({
+      platform: 'luma',
+      sourceId: 'archive-a',
+      key: 'a-5',
+      entryUpdatedAt: isoDaysFromNow(-4),
+    });
+    store.insertEvent(row4);
+    store.insertEvent(row5);
+    const finalArchives = store.syncSourceArchives('luma', 'archive-a', {
+      newArchives: [
+        {
+          sealed: true,
+          updatedAt: row4.entryUpdatedAt,
+          createdAt: stamp,
+          entries: [makeWrite(row4)],
+        },
+      ],
+      nowIso: stamp,
+    });
+    assert.equal(finalArchives.length, 1);
+    assert.equal(finalArchives[0]?.seq, 3);
+    assert.equal(store.getSource('luma', 'archive-a')?.lastArchiveSeq, 3);
+
+    // Appending archive #4 advances archive #3 updatedAt because #3 gained a next-archive link.
+    const seq3Before = store.getArchive('luma', 'archive-a', 3);
+    assert.ok(seq3Before);
+    const withSeq4 = store.syncSourceArchives('luma', 'archive-a', {
+      newArchives: [
+        {
+          sealed: false,
+          updatedAt: row5.entryUpdatedAt,
+          createdAt: stamp,
+          entries: [makeWrite(row5)],
+        },
+      ],
+      nowIso: isoDaysFromNow(0),
+    });
+    assert.equal(withSeq4.length, 2);
+    const seq3After = store.getArchive('luma', 'archive-a', 3);
+    assert.ok(seq3After);
+    assert.ok(
+      Date.parse(seq3After.updatedAt) > Date.parse(seq3Before.updatedAt),
+      'previous tip archive updatedAt must advance when it gains a next-archive link',
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('BridgeStore migrates legacy databases lacking last_archive_seq and archive tables', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lintas-migrate-'));
+  const dbPath = path.join(tempDir, 'legacy.sqlite');
+  try {
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE sources (
+        platform TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        source_url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        html_url TEXT,
+        listing_fingerprint TEXT,
+        listing_checked_at TEXT,
+        feed_updated_at TEXT,
+        external_feed_url TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (platform, source_id)
+      );
+      INSERT INTO sources (platform, source_id, source_url, title, created_at, updated_at)
+      VALUES ('ics', 'legacy-1', 'https://example.org/legacy.ics', 'Legacy Cal', '${NOW.toISOString()}', '${NOW.toISOString()}');
+    `);
+    legacy.close();
+
+    const store = new BridgeStore(dbPath);
+    try {
+      const source = store.getSource('ics', 'legacy-1');
+      assert.ok(source);
+      assert.equal(source.title, 'Legacy Cal');
+      assert.equal(source.lastArchiveSeq, 0);
+      assert.deepEqual(store.listArchivesForSource('ics', 'legacy-1'), []);
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });
